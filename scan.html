@@ -1,0 +1,522 @@
+<!DOCTYPE html>
+<html lang="sk">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>SurveyKit | Mračno bodov</title>
+<style>
+:root { --primary:#F99202; --blue:#0C4DA2; --bg:#f0f2f5; --text:#333; --border:#e1e4e8; --danger:#dc3545; }
+* { box-sizing:border-box; }
+[hidden] { display:none !important; }
+body { margin:0; font-family:'Segoe UI',Roboto,Helvetica,Arial,sans-serif; background:var(--bg); color:var(--text); }
+header { background:var(--primary); color:#fff; padding:14px 20px; font-weight:800; font-size:1.2em; }
+header a { color:inherit; text-decoration:none; }
+main { max-width:720px; margin:0 auto; padding:16px; display:grid; gap:16px; }
+h1 { color:var(--blue); font-size:1.5em; margin:0; }
+p { margin:0; line-height:1.5; }
+.card { background:#fff; border:1px solid var(--border); border-radius:12px; padding:16px; display:grid; gap:14px; }
+label { display:flex; justify-content:space-between; align-items:center; gap:12px; font-weight:600; }
+select { font:inherit; padding:10px; border-radius:6px; border:1px solid #bbb; background:#fff; }
+button { font:inherit; font-weight:700; border:0; border-radius:8px; padding:12px 16px; min-height:48px; background:#e4e8ee; color:var(--text); cursor:pointer; }
+button.main { background:var(--blue); color:#fff; }
+button:disabled { opacity:.5; }
+.row { display:flex; flex-wrap:wrap; gap:8px; }
+.row button { flex:1 1 90px; }
+.error { color:var(--danger); font-weight:600; }
+#view { width:100%; height:60vh; display:block; border-radius:8px; background:#15181d; touch-action:none; }
+pre { white-space:pre-wrap; overflow-wrap:anywhere; font-size:12px; margin:10px 0 0; }
+#hud { position:fixed; inset:0; display:flex; flex-direction:column; justify-content:space-between; pointer-events:none;
+  padding:max(16px,env(safe-area-inset-top)) 16px max(20px,env(safe-area-inset-bottom)); }
+#hud > * { pointer-events:auto; }
+.panel { background:rgba(15,18,24,.78); color:#fff; border-radius:12px; padding:12px 14px; }
+#hint { font-size:.92em; margin-top:4px; }
+#count { font-weight:700; font-size:1.15em; font-variant-numeric:tabular-nums; }
+</style>
+</head>
+<body>
+<header><a href="index.html">SurveyKit</a></header>
+<main>
+  <h1>Mračno bodov</h1>
+
+  <section class="card" id="setup">
+    <p>Pomaly choď okolo objektu a drž telefón 0,5 až 3 m od povrchu. Bod sa uloží, až keď ho telefón uvidí z viacerých miest.</p>
+    <label>Rozostup bodov
+      <select id="voxel"><option value="0.005">5 mm</option><option value="0.01" selected>1 cm</option><option value="0.02">2 cm</option><option value="0.05">5 cm</option></select>
+    </label>
+    <label>Dosah
+      <select id="range"><option value="2">2 m</option><option value="4" selected>4 m</option><option value="6">6 m</option></select>
+    </label>
+    <button class="main" id="start" disabled>Začať skenovať</button>
+    <p class="error" id="error" role="alert" hidden></p>
+  </section>
+
+  <section class="card" id="result" hidden>
+    <p><b id="total"></b> · otáčaj prstom, dvoma prstami približuj a posúvaj</p>
+    <canvas id="view"></canvas>
+    <div class="row">
+      <button data-format="las">Stiahnuť LAS</button>
+      <button data-format="ply">Stiahnuť PLY</button>
+      <button data-format="xyz">Stiahnuť XYZ</button>
+    </div>
+  </section>
+
+  <details class="card"><summary>Diagnostika</summary><pre id="diag"></pre></details>
+</main>
+
+<div id="hud" hidden>
+  <div class="panel"><div id="count"></div><div id="hint" role="status"></div></div>
+  <div class="row"><button id="pause">Pauza</button><button class="main" id="finish">Dokončiť</button></div>
+</div>
+
+<script>
+'use strict';
+const VERSION = '1';
+const MIN_HITS = 3;            // different viewpoints needed before a point counts
+const MAX_POINTS = 2000000;
+const MIN_RANGE = 0.2;
+const INTERVAL_MS = 100, MIN_MOVE = 0.015, MIN_TURN_COS = Math.cos(1.5 * Math.PI / 180);
+const CHUNK = 65536, STRIDE = 16;
+const $ = id => document.getElementById(id);
+
+/* ---------- Point cloud: one averaged point per voxel ---------- */
+class Cloud {
+  constructor(voxel) {
+    this.voxel = voxel; this.size = 0; this.confirmed = 0; this.version = 0;
+    this.alloc(65536);
+  }
+  alloc(n) {
+    const grow = (T, old, k) => { const a = new T(n * k); if (old) a.set(old); return a; };
+    this.cap = n;
+    this.cell = grow(Int32Array, this.cell, 3);
+    this.xyz = grow(Float32Array, this.xyz, 3);
+    this.rgb = grow(Float32Array, this.rgb, 3);
+    this.weight = grow(Float32Array, this.weight, 1);
+    this.hits = grow(Uint8Array, this.hits, 1);
+    this.last = grow(Int32Array, this.last, 1);
+    this.table = new Int32Array(n * 2); // index + 1, 0 = empty
+    for (let i = 0; i < this.size; i++) {
+      const c = this.cell;
+      this.table[~this.find(c[i * 3], c[i * 3 + 1], c[i * 3 + 2])] = i + 1;
+    }
+  }
+  /** Index of the voxel, or ~slot of the free table slot where it belongs. */
+  find(a, b, c) {
+    const mask = this.table.length - 1, t = this.table, cell = this.cell;
+    let h = Math.imul(a, 73856093) ^ Math.imul(b, 19349663) ^ Math.imul(c, 83492791);
+    h = Math.imul(h ^ (h >>> 15), 0x2c1b3c6d);
+    let s = (h ^ (h >>> 13)) & mask;
+    for (;; s = (s + 1) & mask) {
+      const i = t[s] - 1;
+      if (i < 0) return ~s;
+      if (cell[i * 3] === a && cell[i * 3 + 1] === b && cell[i * 3 + 2] === c) return i;
+    }
+  }
+  add(frame, x, y, z, r, g, b, w) {
+    const v = this.voxel, ca = Math.floor(x / v), cb = Math.floor(y / v), cc = Math.floor(z / v);
+    let i = this.find(ca, cb, cc);
+    if (i < 0) {
+      if (this.size >= MAX_POINTS) return;
+      if (this.size === this.cap) { this.alloc(this.cap * 2); i = this.find(ca, cb, cc); }
+      const n = this.size++;
+      this.table[~i] = n + 1;
+      this.cell.set([ca, cb, cc], n * 3);
+      this.xyz.set([x, y, z], n * 3);
+      this.rgb.set([r, g, b], n * 3);
+      this.weight[n] = w; this.hits[n] = 1; this.last[n] = frame;
+      return;
+    }
+    const total = this.weight[i] + w, k = w / total, p = i * 3, q = this.xyz, c = this.rgb;
+    q[p] += (x - q[p]) * k; q[p + 1] += (y - q[p + 1]) * k; q[p + 2] += (z - q[p + 2]) * k;
+    c[p] += (r - c[p]) * k; c[p + 1] += (g - c[p + 1]) * k; c[p + 2] += (b - c[p + 2]) * k;
+    this.weight[i] = total;
+    if (this.last[i] !== frame) {
+      this.last[i] = frame;
+      if (this.hits[i] < 255 && ++this.hits[i] === MIN_HITS) this.confirmed++;
+    }
+  }
+}
+
+/* ---------- Depth frame -> points ---------- */
+/**
+ * depth: {width, height, metres(col,row)}, bufferFromView: column-major matrix between normalized
+ * coordinates (origin top left), proj/pose: column-major projection and camera-to-world,
+ * color: {width, height, data} RGBA with the bottom row first, or null.
+ */
+function integrate(cloud, frame, depth, bufferFromView, proj, pose, color, maxRange) {
+  const { width: w, height: h, metres } = depth;
+  // The mapping is 2D affine: invert it to get view coordinates for each depth pixel.
+  const m = bufferFromView, det = m[0] * m[5] - m[4] * m[1];
+  for (let row = 0; row < h - 1; row++) for (let col = 0; col < w - 1; col++) {
+    const d = metres(col, row);
+    if (!(d > MIN_RANGE && d < maxRange)) continue;
+    // Pixels on a depth edge blend foreground and background.
+    const right = metres(col + 1, row), below = metres(col, row + 1);
+    if ((right && Math.abs(right - d) > d * 0.05) || (below && Math.abs(below - d) > d * 0.05)) continue;
+    const bu = (col + 0.5) / w - m[12], bv = (row + 0.5) / h - m[13];
+    const u = (m[5] * bu - m[4] * bv) / det, v = (m[0] * bv - m[1] * bu) / det;
+    if (u < 0 || u >= 1 || v < 0 || v >= 1) continue; // outside the view there is no colour
+    const x = (2 * u - 1 + proj[8]) * d / proj[0], y = (1 - 2 * v + proj[9]) * d / proj[5];
+    let r = 200, g = 200, b = 200;
+    if (color) {
+      const o = (Math.floor((1 - v) * color.height - 1e-6) * color.width + Math.floor(u * color.width)) * 4;
+      r = color.data[o]; g = color.data[o + 1]; b = color.data[o + 2];
+    }
+    cloud.add(frame,
+      pose[0] * x + pose[4] * y - pose[8] * d + pose[12],
+      pose[1] * x + pose[5] * y - pose[9] * d + pose[13],
+      pose[2] * x + pose[6] * y - pose[10] * d + pose[14],
+      r, g, b, 1 / (d * d)); // depth error grows with distance squared
+  }
+  cloud.version++;
+}
+
+function depthReader(info, format) {
+  const k = info.rawValueToMeters, w = info.width;
+  const raw = format === 'float32' ? new Float32Array(info.data) : new Uint16Array(info.data);
+  return { width: w, height: info.height, raw, metres: (c, r) => raw[r * w + c] * k };
+}
+
+/* ---------- Export: metres, Z up (X right, Y forward, Z height from scan start) ---------- */
+function exportCloud(cloud, format) {
+  const { xyz, rgb } = cloud, n = cloud.confirmed, enc = new TextEncoder();
+  const each = f => {
+    for (let i = 0; i < cloud.size; i++) if (cloud.hits[i] >= MIN_HITS)
+      f(xyz[i * 3], -xyz[i * 3 + 2], xyz[i * 3 + 1], rgb[i * 3] | 0, rgb[i * 3 + 1] | 0, rgb[i * 3 + 2] | 0);
+  };
+  if (format === 'xyz') {
+    const parts = []; let lines = [];
+    each((x, y, z, r, g, b) => {
+      lines.push(`${x.toFixed(4)} ${y.toFixed(4)} ${z.toFixed(4)} ${r} ${g} ${b}\n`);
+      if (lines.length === 50000) { parts.push(lines.join('')); lines = []; }
+    });
+    parts.push(lines.join(''));
+    return new Blob(parts, { type: 'text/plain' });
+  }
+  if (format === 'ply') {
+    const head = enc.encode(`ply\nformat binary_little_endian 1.0\nelement vertex ${n}\nproperty float x\nproperty float y\nproperty float z\nproperty uchar red\nproperty uchar green\nproperty uchar blue\nend_header\n`);
+    const v = new DataView(new ArrayBuffer(n * 15)); let o = 0;
+    each((x, y, z, r, g, b) => {
+      v.setFloat32(o, x, true); v.setFloat32(o + 4, y, true); v.setFloat32(o + 8, z, true);
+      v.setUint8(o + 12, r); v.setUint8(o + 13, g); v.setUint8(o + 14, b); o += 15;
+    });
+    return new Blob([head, v], { type: 'application/octet-stream' });
+  }
+  // LAS 1.2, point format 2
+  const HEAD = 227, REC = 26, S = 0.0001, buf = new ArrayBuffer(HEAD + n * REC), v = new DataView(buf), bytes = new Uint8Array(buf);
+  const lo = [Infinity, Infinity, Infinity], hi = [-Infinity, -Infinity, -Infinity]; let o = HEAD;
+  each((x, y, z, r, g, b) => {
+    [x, y, z].forEach((c, k) => {
+      const q = Math.round(c / S);
+      lo[k] = Math.min(lo[k], q); hi[k] = Math.max(hi[k], q);
+      v.setInt32(o + k * 4, q, true);
+    });
+    v.setUint8(o + 14, 0x09); // return 1 of 1
+    [r, g, b].forEach((c, k) => v.setUint16(o + 20 + k * 2, c * 257, true));
+    o += REC;
+  });
+  const now = new Date(), text = (s, at) => bytes.set(enc.encode(s), at);
+  text('LASF', 0); v.setUint8(24, 1); v.setUint8(25, 2); text('SurveyKit', 26); text('SurveyKit scan', 58);
+  v.setUint16(90, Math.floor((Date.UTC(now.getFullYear(), now.getMonth(), now.getDate()) - Date.UTC(now.getFullYear(), 0, 0)) / 864e5), true);
+  v.setUint16(92, now.getFullYear(), true);
+  v.setUint16(94, HEAD, true); v.setUint32(96, HEAD, true);
+  v.setUint8(104, 2); v.setUint16(105, REC, true);
+  v.setUint32(107, n, true); v.setUint32(111, n, true);
+  for (let k = 0; k < 3; k++) {
+    v.setFloat64(131 + k * 8, S, true);
+    v.setFloat64(179 + k * 16, n ? hi[k] * S : 0, true);
+    v.setFloat64(187 + k * 16, n ? lo[k] * S : 0, true);
+  }
+  return new Blob([buf], { type: 'application/octet-stream' });
+}
+
+/* ---------- WebGL ---------- */
+const canvas = $('view');
+const gl = canvas.getContext('webgl2', { xrCompatible: true, antialias: false });
+
+function program(vs, fs) {
+  const p = gl.createProgram();
+  for (const [type, src] of [[gl.VERTEX_SHADER, vs], [gl.FRAGMENT_SHADER, fs]]) {
+    const s = gl.createShader(type);
+    gl.shaderSource(s, '#version 300 es\nprecision highp float;\n' + src); gl.compileShader(s); gl.attachShader(p, s);
+    if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s));
+  }
+  gl.linkProgram(p);
+  return p;
+}
+
+class PointRenderer {
+  constructor() {
+    this.p = program(
+      `layout(location=0) in vec3 pos; layout(location=1) in vec4 col; uniform mat4 view, proj; uniform float px; out vec3 c;
+       void main(){ gl_Position = proj * view * vec4(pos,1.); gl_PointSize = clamp(px / gl_Position.w, 2., 40.); c = col.rgb;
+         if (col.a * 255. < ${MIN_HITS}. - .5) { gl_Position = vec4(2.,2.,2.,1.); gl_PointSize = 1.; } }`,
+      `in vec3 c; out vec4 o; void main(){ o = vec4(c,1.); }`);
+    this.u = Object.fromEntries(['view', 'proj', 'px'].map(n => [n, gl.getUniformLocation(this.p, n)]));
+    this.chunks = []; this.bytes = new ArrayBuffer(CHUNK * STRIDE);
+    this.f32 = new Float32Array(this.bytes); this.u8 = new Uint8Array(this.bytes);
+    this.reset();
+  }
+  reset() { this.uploaded = 0; this.roll = 0; this.version = -1; this.stale = 0; }
+  upload(cloud, from, to) {
+    const n = Math.floor(from / CHUNK);
+    if (!this.chunks[n]) {
+      const vao = gl.createVertexArray(), buf = gl.createBuffer();
+      gl.bindVertexArray(vao); gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+      gl.bufferData(gl.ARRAY_BUFFER, CHUNK * STRIDE, gl.DYNAMIC_DRAW);
+      gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 3, gl.FLOAT, false, STRIDE, 0);
+      gl.enableVertexAttribArray(1); gl.vertexAttribPointer(1, 4, gl.UNSIGNED_BYTE, true, STRIDE, 12);
+      gl.bindVertexArray(null);
+      this.chunks[n] = { vao, buf };
+    }
+    for (let i = from, k = 0; i < to; i++, k++) {
+      for (let a = 0; a < 3; a++) { this.f32[k * 4 + a] = cloud.xyz[i * 3 + a]; this.u8[k * 16 + 12 + a] = cloud.rgb[i * 3 + a]; }
+      this.u8[k * 16 + 15] = cloud.hits[i];
+    }
+    gl.bindBuffer(gl.ARRAY_BUFFER, this.chunks[n].buf);
+    gl.bufferSubData(gl.ARRAY_BUFFER, (from % CHUNK) * STRIDE, this.u8, 0, (to - from) * STRIDE);
+  }
+  /** Uploads new points at once and refreshes older, re-averaged ones one chunk per frame. */
+  sync(cloud) {
+    while (this.uploaded < cloud.size) {
+      const to = Math.min(cloud.size, (Math.floor(this.uploaded / CHUNK) + 1) * CHUNK);
+      this.upload(cloud, this.uploaded, to); this.uploaded = to;
+    }
+    const chunks = Math.ceil(cloud.size / CHUNK);
+    if (this.version !== cloud.version) { this.version = cloud.version; this.stale = chunks; }
+    if (this.stale > 0) {
+      this.stale--; this.roll = (this.roll + 1) % chunks;
+      this.upload(cloud, this.roll * CHUNK, Math.min(cloud.size, (this.roll + 1) * CHUNK));
+    }
+    return this.stale > 0;
+  }
+  draw(cloud, view, proj, heightPx) {
+    gl.useProgram(this.p); gl.enable(gl.DEPTH_TEST);
+    gl.uniformMatrix4fv(this.u.view, false, view); gl.uniformMatrix4fv(this.u.proj, false, proj);
+    gl.uniform1f(this.u.px, cloud.voxel * 1.3 * proj[5] * heightPx / 2);
+    for (let n = 0; n * CHUNK < this.uploaded; n++) {
+      gl.bindVertexArray(this.chunks[n].vao);
+      gl.drawArrays(gl.POINTS, 0, Math.min(CHUNK, this.uploaded - n * CHUNK));
+    }
+    gl.bindVertexArray(null);
+  }
+}
+
+/** Copies the opaque camera texture into a small buffer readable by JS. */
+class CameraReader {
+  constructor() {
+    this.p = program(
+      `out vec2 uv; void main(){ uv = vec2(gl_VertexID & 1, gl_VertexID >> 1); gl_Position = vec4(uv * 2. - 1., 0., 1.); }`,
+      `in vec2 uv; uniform sampler2D t; out vec4 o; void main(){ o = vec4(texture(t, uv).rgb, 1.); }`);
+    this.tex = gl.createTexture(); this.fbo = gl.createFramebuffer(); this.vao = gl.createVertexArray(); this.width = 0;
+  }
+  read(texture, camW, camH) {
+    const scale = Math.min(1, 480 / Math.max(camW, camH)), w = Math.round(camW * scale), h = Math.round(camH * scale);
+    gl.activeTexture(gl.TEXTURE0);
+    if (w !== this.width || h !== this.height) {
+      this.width = w; this.height = h; this.data = new Uint8Array(w * h * 4);
+      gl.bindTexture(gl.TEXTURE_2D, this.tex);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, this.fbo);
+      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, this.tex, 0);
+    }
+    gl.bindFramebuffer(gl.FRAMEBUFFER, this.fbo);
+    gl.viewport(0, 0, w, h); gl.disable(gl.DEPTH_TEST); gl.useProgram(this.p); gl.bindVertexArray(this.vao);
+    gl.bindTexture(gl.TEXTURE_2D, texture);
+    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+    gl.readPixels(0, 0, w, h, gl.RGBA, gl.UNSIGNED_BYTE, this.data);
+    gl.bindVertexArray(null); gl.bindTexture(gl.TEXTURE_2D, null);
+    return this;
+  }
+}
+
+/* ---------- Diagnostics ---------- */
+const diag = { verzia: VERSION, prehliadac: navigator.userAgent };
+function showDiag(more) {
+  Object.assign(diag, more);
+  $('diag').textContent = Object.entries(diag).map(([k, v]) => `${k}: ${v}`).join('\n');
+}
+function showError(text) { $('error').textContent = text; $('error').hidden = !text; }
+const number = n => n.toLocaleString('sk-SK');
+
+/* ---------- Scanning ---------- */
+let cloud = null, points = null, camera = null, saved = true, session = null;
+
+async function start() {
+  if (!saved && !confirm('Nový sken zmaže ten aktuálny, ktorý si ešte nestiahol. Pokračovať?')) return;
+  showError(''); $('start').disabled = true;
+  const maxRange = +$('range').value;
+  try {
+    $('hud').hidden = false;
+    const s = await navigator.xr.requestSession('immersive-ar', {
+      requiredFeatures: ['depth-sensing', 'dom-overlay'],
+      optionalFeatures: ['camera-access'],
+      domOverlay: { root: $('hud') },
+      depthSensing: {
+        usagePreference: ['cpu-optimized'],
+        dataFormatPreference: ['luminance-alpha', 'float32'],
+        depthTypeRequest: ['raw', 'smooth'], // ignored by browsers that do not know it
+      },
+    });
+    session = s;
+    s.addEventListener('end', finished);
+    await gl.makeXRCompatible();
+    s.updateRenderState({ baseLayer: new XRWebGLLayer(s, gl), depthNear: 0.05, depthFar: 50 });
+    const space = await s.requestReferenceSpace('local');
+    points ??= new PointRenderer(); camera ??= new CameraReader();
+    points.reset(); cloud = new Cloud(+$('voxel').value); saved = true;
+    run(s, space, maxRange);
+  } catch (e) {
+    if (session) await session.end().catch(() => {});
+    $('hud').hidden = true;
+    showDiag({ chyba: `${e.name}: ${e.message}` });
+    showError(e.name === 'NotSupportedError' ? 'Tento telefón alebo prehliadač nepodporuje snímanie hĺbky. Potrebuješ aktuálny Chrome a telefón s ARCore Depth API.'
+      : e.name === 'NotAllowedError' ? 'Bez povolenia kamery a AR sa skenovať nedá. Povoľ ich v nastaveniach stránky v Chrome.'
+      : `Skenovanie sa nepodarilo spustiť (${e.name}: ${e.message}).`);
+  } finally { $('start').disabled = false; }
+}
+
+function run(s, space, maxRange) {
+  const binding = s.enabledFeatures?.includes('camera-access') && window.XRWebGLBinding ? new XRWebGLBinding(s, gl) : null;
+  let paused = false, warning = '', last = null, lastTime = 0, frames = 0, lastDepthTime = performance.now();
+  const setPaused = p => { paused = p; $('pause').textContent = p ? 'Pokračovať' : 'Pauza'; };
+  setPaused(false);
+  $('pause').onclick = () => { warning = ''; setPaused(!paused); };
+  $('finish').onclick = () => s.end();
+  // The coordinate origin moved, new points would no longer fit the old ones.
+  space.addEventListener('reset', () => { setPaused(true); warning = 'Telefón stratil polohu. Dokonči sken, ďalšie body by nemuseli sadnúť.'; });
+  showDiag({ hlbka: `${s.depthUsage} ${s.depthDataFormat} ${s.depthType ?? 'typ neznámy'}`, farba: binding ? 'áno' : 'nie', chyba: '-' });
+
+  const hint = text => {
+    $('count').textContent = `${number(cloud.confirmed)} bodov`;
+    $('hint').textContent = warning || text;
+  };
+
+  const onFrame = (time, frame) => {
+    s.requestAnimationFrame(onFrame);
+    const layer = s.renderState.baseLayer, pose = frame.getViewerPose(space);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, layer.framebuffer);
+    gl.clearColor(0, 0, 0, 0); gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+    if (!pose || pose.emulatedPosition) return hint('Hľadám polohu. Pomaly hýb telefónom, miesto musí byť dobre osvetlené.');
+    const view = pose.views[0], cam = view.transform.matrix;
+
+    // Only a changed viewpoint brings new information, and it averages the noise out.
+    const moved = !last || Math.hypot(cam[12] - last[12], cam[13] - last[13], cam[14] - last[14]) > MIN_MOVE ||
+      cam[8] * last[8] + cam[9] * last[9] + cam[10] * last[10] < MIN_TURN_COS;
+    if (!paused && moved && time - lastTime > INTERVAL_MS) {
+      const info = frame.getDepthInformation(view);
+      if (info) {
+        lastTime = time; lastDepthTime = performance.now(); last = Float32Array.from(cam);
+        const color = binding && view.camera
+          ? camera.read(binding.getCameraImage(view.camera), view.camera.width, view.camera.height) : null;
+        const t = performance.now(), depth = depthReader(info, s.depthDataFormat);
+        integrate(cloud, ++frames, depth, info.normDepthBufferFromNormView.matrix, view.projectionMatrix, cam, color, maxRange);
+        saved = cloud.confirmed === 0;
+        if (frames % 10 === 1) showDiag({ snimky: frames, rozmer_hlbky: `${info.width}x${info.height}`,
+          stred_m: depth.metres(info.width >> 1, info.height >> 1).toFixed(2),
+          kamera: view.camera ? `${view.camera.width}x${view.camera.height}` : '-',
+          bunky: cloud.size, spracovanie_ms: (performance.now() - t).toFixed(1) });
+      }
+    }
+    hint(paused ? 'Pozastavené' : cloud.size >= MAX_POINTS ? 'Sken je plný. Dokonči ho a pokračuj novým.'
+      : performance.now() - lastDepthTime > 4000 ? 'Hýb telefónom do strán, aby vedel odmerať hĺbku.' : 'Skenujem');
+
+    points.sync(cloud);
+    const vp = layer.getViewport(view);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, layer.framebuffer);
+    gl.viewport(vp.x, vp.y, vp.width, vp.height);
+    points.draw(cloud, view.transform.inverse.matrix, view.projectionMatrix, vp.height);
+  };
+  s.requestAnimationFrame(onFrame);
+}
+
+function finished() {
+  session = null; $('hud').hidden = true;
+  if (!cloud) return;
+  if (!cloud.confirmed) { $('result').hidden = true; return showError('Sken nemá žiadne body. Skús ísť pomalšie, bližšie k povrchu a pri lepšom svetle.'); }
+  $('result').hidden = false; $('total').textContent = `${number(cloud.confirmed)} bodov`;
+  orbit.fit(); orbit.request();
+  $('result').scrollIntoView();
+}
+
+/* ---------- 3D viewer ---------- */
+const orbit = {
+  yaw: 0.6, pitch: 0.5, dist: 3, target: [0, 0, 0], pending: false, touches: new Map(),
+  fit() {
+    const axes = [0, 1, 2].map(a => {
+      const v = [], step = Math.max(1, Math.floor(cloud.size / 20000));
+      for (let i = 0; i < cloud.size; i += step) if (cloud.hits[i] >= MIN_HITS) v.push(cloud.xyz[i * 3 + a]);
+      v.sort((p, q) => p - q);
+      return v.length ? [v[Math.floor(v.length * .02)], v[Math.floor(v.length * .98)]] : [0, 1];
+    });
+    this.target = axes.map(([a, b]) => (a + b) / 2);
+    this.dist = Math.max(0.3, Math.hypot(...axes.map(([a, b]) => b - a)) * 1.3);
+    this.yaw = 0.6; this.pitch = 0.5;
+  },
+  basis() {
+    const [cy, sy, cp, sp] = [Math.cos(this.yaw), Math.sin(this.yaw), Math.cos(this.pitch), Math.sin(this.pitch)];
+    return { right: [cy, 0, -sy], up: [-sy * sp, cp, -cy * sp], back: [sy * cp, sp, cy * cp] };
+  },
+  request() { if (!this.pending) { this.pending = true; requestAnimationFrame(() => this.draw()); } },
+  draw() {
+    this.pending = false;
+    if (session || !cloud || $('result').hidden) return;
+    const dpr = devicePixelRatio, w = Math.round(canvas.clientWidth * dpr), h = Math.round(canvas.clientHeight * dpr);
+    if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }
+    const { right: r, up: u, back: b } = this.basis(), t = this.target, eye = t.map((c, i) => c + b[i] * this.dist);
+    const dot = a => -(a[0] * eye[0] + a[1] * eye[1] + a[2] * eye[2]);
+    const view = [r[0], u[0], b[0], 0, r[1], u[1], b[1], 0, r[2], u[2], b[2], 0, dot(r), dot(u), dot(b), 1];
+    const f = 1.8, near = this.dist * 0.01, far = this.dist * 20 + 50;
+    const proj = [f * h / w, 0, 0, 0, 0, f, 0, 0, 0, 0, (far + near) / (near - far), -1, 0, 0, 2 * far * near / (near - far), 0];
+    const more = points.sync(cloud);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null); gl.viewport(0, 0, w, h);
+    gl.clearColor(0.08, 0.09, 0.11, 1); gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+    points.draw(cloud, view, proj, h);
+    if (more) this.request();
+  },
+  zoom(k) { this.dist = Math.min(200, Math.max(0.05, this.dist * k)); this.request(); },
+  move(e) {
+    const old = this.touches.get(e.pointerId);
+    if (!old) return;
+    const before = [...this.touches.values()];
+    const dx = e.clientX - old.x, dy = e.clientY - old.y;
+    this.touches.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    if (before.length === 1) {
+      this.yaw -= dx * 0.008; this.pitch = Math.max(-1.55, Math.min(1.55, this.pitch + dy * 0.008));
+    } else if (before.length === 2) {
+      const after = [...this.touches.values()], gap = p => Math.hypot(p[0].x - p[1].x, p[0].y - p[1].y);
+      this.zoom(gap(before) / Math.max(1, gap(after)));
+      const { right, up } = this.basis(), k = this.dist / canvas.clientHeight / 1.8; // half of 2/f: each finger moves the centre by half
+      this.target = this.target.map((c, i) => c - right[i] * dx * k + up[i] * dy * k);
+    }
+    this.request();
+  },
+};
+canvas.addEventListener('pointerdown', e => { canvas.setPointerCapture(e.pointerId); orbit.touches.set(e.pointerId, { x: e.clientX, y: e.clientY }); });
+canvas.addEventListener('pointermove', e => orbit.move(e));
+for (const t of ['pointerup', 'pointercancel']) canvas.addEventListener(t, e => orbit.touches.delete(e.pointerId));
+canvas.addEventListener('wheel', e => { e.preventDefault(); orbit.zoom(Math.exp(e.deltaY * 0.001)); }, { passive: false });
+addEventListener('resize', () => orbit.request());
+
+/* ---------- Page ---------- */
+$('start').onclick = start;
+for (const b of document.querySelectorAll('[data-format]')) b.onclick = () => {
+  const d = new Date(), two = n => String(n).padStart(2, '0'), a = document.createElement('a');
+  a.href = URL.createObjectURL(exportCloud(cloud, b.dataset.format));
+  a.download = `sken_${d.getFullYear()}-${two(d.getMonth() + 1)}-${two(d.getDate())}_${two(d.getHours())}${two(d.getMinutes())}.${b.dataset.format}`;
+  a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 60000);
+  saved = true;
+};
+addEventListener('beforeunload', e => { if (!saved) e.preventDefault(); });
+
+(async () => {
+  showDiag();
+  if (!gl) return showError('Prehliadač nepodporuje WebGL 2.');
+  if (!isSecureContext) return showError('Kamera funguje len cez HTTPS adresu.');
+  const ok = await navigator.xr?.isSessionSupported('immersive-ar').catch(() => false);
+  showDiag({ ar: ok ? 'áno' : 'nie' });
+  if (ok) $('start').disabled = false;
+  else showError('Skenovať sa dá len na Androide v prehliadači Chrome, na telefóne s podporou ARCore. Na počítači ani na iPhone to nejde.');
+})();
+</script>
+</body>
+</html>
