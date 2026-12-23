@@ -6,10 +6,14 @@ import android.app.AlertDialog
 import android.content.ClipData
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import android.graphics.Canvas
 import android.net.Uri
 import android.opengl.GLSurfaceView
 import android.os.Bundle
 import android.provider.Settings
+import android.os.SystemClock
+import android.text.format.Formatter
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
@@ -27,14 +31,21 @@ import com.google.ar.core.Config
 import com.google.ar.core.Session
 import online.surveykit.scan.core.ExportFormat
 import online.surveykit.scan.core.Exporter
+import online.surveykit.scan.core.FloorPlan
+import online.surveykit.scan.core.Region
+import online.surveykit.scan.core.ScanStore
+import online.surveykit.scan.core.Volume
+import online.surveykit.scan.core.VoxelCloud
 import java.io.File
+import java.io.OutputStream
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.Executors
 import kotlin.concurrent.thread
 import kotlin.math.hypot
 
-class MainActivity : Activity() {
+class MainActivity : Activity(), PlanScreen.Host {
     private lateinit var glView: GLSurfaceView
     private lateinit var renderer: ScanRenderer
     private lateinit var count: TextView
@@ -44,6 +55,8 @@ class MainActivity : Activity() {
     private lateinit var viewButton: Button
     private lateinit var exportButton: Button
     private lateinit var newButton: Button
+    private lateinit var miniMap: MapView
+    private lateinit var planScreen: PlanScreen
 
     private var session: Session? = null
     private var installRequested = false
@@ -51,7 +64,23 @@ class MainActivity : Activity() {
     private var exporting = false
     private var exported = true
     private var exportFile: File? = null
+    private var exportIsWholeScan = false
     private var pointCount = 0
+    private var latest: ScanRenderer.Status? = null
+
+    private val worker = Executors.newSingleThreadExecutor()
+    private var planVersion = -1
+    private var planTime = 0L
+    private var planBusy = false
+
+    private val saver = Executors.newSingleThreadExecutor()
+    private lateinit var store: ScanStore
+    private var savedVersion = 0
+    private var nextSave = 0L
+    private var saveBusy = false
+    private var saveWarned = false
+    private var paused = false
+    private var loading = false
     private var voxel = 1
     private var range = 1
 
@@ -60,6 +89,7 @@ class MainActivity : Activity() {
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         exportFile = state?.getString("export")?.let(::File)
 
+        store = ScanStore(File(filesDir, "scan.bin"))
         glView = GLSurfaceView(this)
         @Suppress("DEPRECATION")
         renderer = ScanRenderer({ windowManager.defaultDisplay.rotation }) { s -> runOnUiThread { show(s) } }
@@ -73,6 +103,7 @@ class MainActivity : Activity() {
         root.addView(glView)
         root.addView(controls())
         setContentView(root)
+        loadSaved()
     }
 
     private fun controls(): View {
@@ -109,10 +140,19 @@ class MainActivity : Activity() {
         exportButton = button("Export") { chooseFormat() }
         newButton = button("Nový") { newScan() }
 
+        miniMap = MapView(this, interactive = false).apply {
+            contentDescription = "Pôdorys"
+            visibility = View.GONE
+            setOnClickListener { planScreen.visibility = View.VISIBLE; planScreen.map.fit(); planChanged() }
+        }
+        planScreen = PlanScreen(this, this).apply { visibility = View.GONE }
+
         return FrameLayout(this).apply {
             fitsSystemWindows = true
             addView(panel, FrameLayout.LayoutParams(-1, -2, Gravity.TOP))
             addView(row, FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM))
+            addView(miniMap, FrameLayout.LayoutParams(dp(140), dp(140), Gravity.BOTTOM or Gravity.END).apply { setMargins(0, 0, dp(12), dp(68)) })
+            addView(planScreen, FrameLayout.LayoutParams(-1, -1))
         }
     }
 
@@ -123,16 +163,117 @@ class MainActivity : Activity() {
         count.text = String.format(Locale.forLanguageTag("sk"), "%,d bodov", s.points)
         if (!exporting) hint.text = s.hint
         diagnostics.text = s.diagnostics
+        latest = s
+        for (m in listOf(miniMap, planScreen.map)) { m.camera = s.camera; m.path = s.path; if (m.isShown) m.invalidate() }
+        miniMap.visibility = if (s.points > 0) View.VISIBLE else View.GONE
+        val now = SystemClock.elapsedRealtime()
+        if (s.version != planVersion && now - planTime > 1000) updatePlan()
+        if (s.version != savedVersion && now > nextSave) saveScan()
         refresh()
     }
+
+    // ---- Floor plan ----
+
+    private fun updatePlan() {
+        val s = latest ?: return
+        if (planBusy) return // the version check in show() brings us back
+        planBusy = true
+        planVersion = s.version
+        val big = planScreen.visibility == View.VISIBLE
+        val slice = planScreen.slice
+        worker.execute {
+            val small = FloorPlan.build(s.cloud, null, 160)
+            val smallImage = small?.let(MapView::image)
+            val large = if (big) FloorPlan.build(s.cloud, slice, 1000) else null
+            val largeImage = large?.let(MapView::image)
+            runOnUiThread {
+                planBusy = false
+                planTime = SystemClock.elapsedRealtime()
+                if (s.cloud.voxelSize != latest?.cloud?.voxelSize || latest?.points == 0) return@runOnUiThread // another scan by now
+                miniMap.setPlan(small, smallImage)
+                if (big) planScreen.show(large, largeImage)
+            }
+        }
+    }
+
+    override fun planChanged() { planVersion = -1; planTime = 0 }
+
+    override fun cropChanged(region: Region?) {
+        renderer.crop = region
+        if (renderer.orbiting) glView.queueEvent { renderer.fitOrbit() }
+    }
+
+    override fun computeVolume(region: Region, tilted: Boolean, done: (Volume.Result?) -> Unit) {
+        val cloud = latest?.cloud ?: return
+        worker.execute { val v = Volume.compute(cloud, region, tilted); runOnUiThread { if (!isDestroyed) done(v) } }
+    }
+
+    override fun closePlan() { planScreen.visibility = View.GONE }
+
+    override fun exportPlan() {
+        val plan = planScreen.plan ?: return
+        AlertDialog.Builder(this).setTitle("Pôdorys").setItems(arrayOf("Obrázok PNG", "Výkres DXF")) { _, i ->
+            if (i == 0) {
+                val image = Bitmap.createBitmap(planScreen.map.width, planScreen.map.height, Bitmap.Config.ARGB_8888)
+                planScreen.map.draw(Canvas(image))
+                writeFile("podorys", "png", false) { image.compress(Bitmap.CompressFormat.PNG, 100, it) }
+            } else {
+                val region = planScreen.region
+                writeFile("podorys", "dxf", false) { plan.writeDxf(region, it) }
+            }
+        }.show()
+    }
+
+    // ---- Continuous saving ----
+
+    private fun saveScan() {
+        val s = latest ?: return
+        if (saveBusy || loading || s.version == savedVersion || s.cloud.size == 0) return
+        saveBusy = true
+        val start = SystemClock.elapsedRealtime()
+        saver.execute {
+            val result = runCatching { store.save(s.cloud) }
+            runOnUiThread {
+                saveBusy = false
+                val now = SystemClock.elapsedRealtime()
+                // Large scans take longer to write, so save them less often.
+                nextSave = now + maxOf(15_000, (now - start) * 20)
+                result.onSuccess {
+                    savedVersion = s.version
+                    if (paused) saveScan() // points that came after this save began
+                }.onFailure {
+                    if (!saveWarned) { saveWarned = true; toast("Priebežné ukladanie zlyhalo: ${it.message}") }
+                }
+            }
+        }
+    }
+
+    private fun loadSaved() {
+        if (!store.exists) return
+        loading = true
+        saver.execute {
+            val result = runCatching { VoxelCloud.restore(store.load()) }
+            runOnUiThread {
+                result.onSuccess { cloud ->
+                    glView.queueEvent {
+                        renderer.restore(cloud)
+                        runOnUiThread { loading = false; exported = false; refresh() }
+                    }
+                }.onFailure { loading = false; toast("Uložený sken sa nedá načítať: ${it.message}") }
+                refresh()
+            }
+        }
+    }
+
+    // ---- Controls ----
 
     private fun refresh() {
         scanButton.text = if (renderer.scanning) "Pauza" else "Skenovať"
         viewButton.text = if (renderer.orbiting) "Kamera" else "3D"
-        scanButton.isEnabled = session != null && !exporting
+        scanButton.isEnabled = session != null && !exporting && !loading && !renderer.restored
         viewButton.isEnabled = pointCount > 0 && !exporting
         exportButton.isEnabled = pointCount > 0 && !exporting
-        newButton.isEnabled = !exporting
+        newButton.isEnabled = !exporting && !loading
     }
 
     private fun newScan() {
@@ -155,35 +296,48 @@ class MainActivity : Activity() {
                 voxel = v.selectedItemPosition; range = r.selectedItemPosition
                 exported = true
                 renderer.maxRange = RANGES[range].second
-                glView.queueEvent { renderer.newScan(VOXELS[voxel].second) }
+                planScreen.reset()
+                miniMap.setPlan(null, null)
+                glView.queueEvent {
+                    renderer.newScan(VOXELS[voxel].second)
+                    // Behind any save of the old scan that is still running.
+                    runOnUiThread { nextSave = 0; saver.execute { store.delete() }; refresh() }
+                }
             }.show()
     }
 
     private fun chooseFormat() {
-        AlertDialog.Builder(this).setTitle("Formát").setItems(ExportFormat.entries.map { it.label }.toTypedArray()) { _, i ->
+        AlertDialog.Builder(this).setTitle(if (renderer.crop != null) "Export len vybranej oblasti" else "Export celého skenu").setItems(ExportFormat.entries.map { it.label }.toTypedArray()) { _, i ->
             export(ExportFormat.entries[i])
         }.show()
     }
 
     private fun export(format: ExportFormat) {
+        renderer.scanning = false
+        val region = renderer.crop
+        // Queued behind the current frame, so its points are included.
+        glView.queueEvent {
+            val cloud = renderer.cloud.view()
+            runOnUiThread { writeFile("sken", format.extension, region == null) { Exporter.write(cloud, region, format, it) } }
+        }
+    }
+
+    private fun writeFile(prefix: String, extension: String, wholeScan: Boolean, write: (OutputStream) -> Unit) {
+        if (exporting) return
         exporting = true
         hint.text = "Exportujem"
-        renderer.scanning = false
         refresh()
-        // Queued behind the current frame: from then on nothing changes the cloud until the export ends.
-        glView.queueEvent {
-            val cloud = renderer.cloud
-            thread {
-                val result = runCatching {
-                    val dir = File(cacheDir, "export").apply { deleteRecursively(); mkdirs() }
-                    val name = "sken_" + SimpleDateFormat("yyyy-MM-dd_HHmm", Locale.US).format(Date())
-                    File(dir, "$name.${format.extension}").also { f -> f.outputStream().buffered(1 shl 16).use { Exporter.write(cloud, format, it) } }
-                }
-                runOnUiThread {
-                    exporting = false
-                    refresh()
-                    result.onSuccess(::offer).onFailure { toast("Export sa nepodaril: ${it.message}") }
-                }
+        thread {
+            val result = runCatching {
+                val dir = File(cacheDir, "export").apply { deleteRecursively(); mkdirs() }
+                val name = prefix + SimpleDateFormat("_yyyy-MM-dd_HHmm", Locale.US).format(Date())
+                File(dir, "$name.$extension").also { f -> f.outputStream().buffered(1 shl 16).use(write) }
+            }
+            runOnUiThread {
+                exporting = false
+                exportIsWholeScan = wholeScan
+                refresh()
+                result.onSuccess(::offer).onFailure { toast("Export sa nepodaril: ${it.message}") }
             }
         }
     }
@@ -191,7 +345,7 @@ class MainActivity : Activity() {
     private fun offer(file: File) {
         if (isFinishing || isDestroyed) return
         exportFile = file
-        AlertDialog.Builder(this).setTitle("${file.name} (${file.length() / 1_000_000} MB)")
+        AlertDialog.Builder(this).setTitle("${file.name} (${Formatter.formatShortFileSize(this, file.length())})")
             .setItems(arrayOf("Uložiť do telefónu", "Zdieľať")) { _, i -> if (i == 0) save(file) else share(file) }
             .show()
     }
@@ -221,7 +375,7 @@ class MainActivity : Activity() {
         thread {
             val r = runCatching { contentResolver.openOutputStream(uri, "wt")!!.use { out -> file.inputStream().use { it.copyTo(out) } } }
             runOnUiThread {
-                r.onSuccess { exported = true; toast("Uložené") }.onFailure { toast("Uloženie sa nepodarilo: ${it.message}") }
+                r.onSuccess { if (exportIsWholeScan) exported = true; toast("Uložené") }.onFailure { toast("Uloženie sa nepodarilo: ${it.message}") }
             }
         }
     }
@@ -233,13 +387,14 @@ class MainActivity : Activity() {
 
     @Deprecated("Deprecated in Java")
     override fun onBackPressed() {
-        if (exported || pointCount == 0) { @Suppress("DEPRECATION") return super.onBackPressed() }
-        AlertDialog.Builder(this).setMessage("Sken nie je uložený. Zavrieť aplikáciu a zahodiť ho?")
-            .setNegativeButton("Zostať", null).setPositiveButton("Zahodiť") { _, _ -> finish() }.show()
+        // No warning needed when leaving: the scan is saved and opens again next time.
+        @Suppress("DEPRECATION")
+        if (planScreen.visibility == View.VISIBLE) closePlan() else super.onBackPressed()
     }
 
     override fun onResume() {
         super.onResume()
+        paused = false
         if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
             if (!askedPermission) { askedPermission = true; requestPermissions(arrayOf(Manifest.permission.CAMERA), 1) } else noPermission()
         } else startAr()
@@ -292,10 +447,14 @@ class MainActivity : Activity() {
         renderer.session = null
         renderer.scanning = false
         session?.pause()
+        paused = true
+        saveScan()
     }
 
     override fun onDestroy() {
         super.onDestroy()
+        worker.shutdown()
+        saver.shutdown() // still finishes a save in progress
         session?.close()
         session = null
     }
@@ -307,9 +466,21 @@ class MainActivity : Activity() {
         private var x = 0f
         private var y = 0f
         private var gap = 0f
+        private var downX = 0f
+        private var downY = 0f
+        private var tap = false
 
         override fun onTouch(v: View, e: MotionEvent): Boolean {
             if (!renderer.orbiting) return false
+            when (e.actionMasked) {
+                MotionEvent.ACTION_DOWN -> { downX = e.x; downY = e.y; tap = true }
+                MotionEvent.ACTION_POINTER_DOWN -> tap = false
+                MotionEvent.ACTION_MOVE -> if (hypot(e.x - downX, e.y - downY) > dp(8)) tap = false
+                MotionEvent.ACTION_UP -> if (tap && e.eventTime - e.downTime < 400) {
+                    val px = e.x; val py = e.y
+                    glView.queueEvent { renderer.measure(px, py, dp(20).toFloat()) }
+                }
+            }
             val lifted = if (e.actionMasked == MotionEvent.ACTION_POINTER_UP) e.actionIndex else -1
             val ids = (0 until e.pointerCount).filter { it != lifted }.take(2)
             val cx = ids.map { e.getX(it) }.average().toFloat()

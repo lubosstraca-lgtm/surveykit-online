@@ -4,6 +4,7 @@ import android.opengl.GLES11Ext
 import android.opengl.GLES30.*
 import com.google.ar.core.Coordinates2d
 import com.google.ar.core.Frame
+import online.surveykit.scan.core.Region
 import online.surveykit.scan.core.VoxelCloud
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -77,11 +78,13 @@ class PointRenderer {
     private val staging = ByteBuffer.allocateDirect(CHUNK * STRIDE).order(ByteOrder.nativeOrder())
     private var uploaded = 0
     private var roll = 0
+    private var region: Region? = null
 
     fun reset() { uploaded = 0; roll = 0 }
 
     /** New points go up at once; older ones, which keep being averaged, are refreshed one chunk per frame. */
-    fun sync(cloud: VoxelCloud) {
+    fun sync(cloud: VoxelCloud, region: Region?) {
+        if (region !== this.region) { this.region = region; reset() }
         while (uploaded < cloud.size) {
             val to = minOf(cloud.size, (uploaded / CHUNK + 1) * CHUNK)
             upload(cloud, uploaded, to)
@@ -107,9 +110,11 @@ class PointRenderer {
             chunks.add(intArrayOf(vao[0], vbo[0]))
         }
         staging.clear()
+        val r = region
         for (i in from until to) {
+            val hits = if (r == null || r.contains(c.x(i), c.y(i), c.z(i))) c.hits(i) else 0 // 0 hides the point
             staging.putFloat(c.x(i)).putFloat(c.y(i)).putFloat(c.z(i))
-            staging.put(c.r(i).toByte()).put(c.g(i).toByte()).put(c.b(i).toByte()).put(c.hits(i).toByte())
+            staging.put(c.r(i).toByte()).put(c.g(i).toByte()).put(c.b(i).toByte()).put(hits.toByte())
         }
         staging.flip()
         glBindBuffer(GL_ARRAY_BUFFER, chunks[n][1])
@@ -133,4 +138,31 @@ class PointRenderer {
     }
 
     private companion object { const val CHUNK = 65536; const val STRIDE = 16 }
+}
+
+/** Measured points and the line between them, drawn over everything. Create on the GL thread. */
+class MarkRenderer {
+    private val prog = program(
+        "layout(location=0) in vec3 pos; uniform mat4 mvp; void main(){ gl_Position = mvp * vec4(pos, 1.); gl_PointSize = 28.; }",
+        "precision mediump float; uniform vec4 col; out vec4 o; void main(){ o = col; }",
+    )
+    private val buffer = ByteBuffer.allocateDirect(24).order(ByteOrder.nativeOrder()).asFloatBuffer()
+
+    fun draw(mvp: FloatArray, points: List<FloatArray>) {
+        if (points.isEmpty()) return
+        buffer.clear()
+        points.forEach { buffer.put(it) }
+        buffer.rewind()
+        glDisable(GL_DEPTH_TEST)
+        glUseProgram(prog)
+        glUniformMatrix4fv(glGetUniformLocation(prog, "mvp"), 1, false, mvp, 0)
+        glUniform4f(glGetUniformLocation(prog, "col"), 0.98f, 0.57f, 0.01f, 1f)
+        glBindVertexArray(0)
+        glBindBuffer(GL_ARRAY_BUFFER, 0)
+        glEnableVertexAttribArray(0); glVertexAttribPointer(0, 3, GL_FLOAT, false, 0, buffer)
+        glLineWidth(6f)
+        if (points.size == 2) glDrawArrays(GL_LINES, 0, 2)
+        glDrawArrays(GL_POINTS, 0, points.size)
+        glDisableVertexAttribArray(0)
+    }
 }

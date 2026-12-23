@@ -97,19 +97,69 @@ class VoxelCloud(val voxelSize: Float, val maxPoints: Int = 3_000_000) {
         weight = weight.copyOf(n)
         hits = hits.copyOf(n)
         lastFrame = lastFrame.copyOf(n)
-        val t = IntArray(n * 2)
+        table = buildTable(n * 2)
+    }
+
+    private fun buildTable(n: Int): IntArray {
+        val t = IntArray(n)
         for (i in 0 until size) {
             var s = slotOf(keys[i], t.size)
             while (t[s] != 0) s = (s + 1) and (t.size - 1)
             t[s] = i + 1
         }
-        table = t
+        return t
     }
 
+    /** Cheap; see [CloudView]. Call on the thread that mutates the cloud. */
+    fun view() = CloudView(voxelSize, size, keys, xyz, rgb, weight, hits)
+
     companion object {
+        /** Takes over the arrays of a stored cloud. */
+        fun restore(v: CloudView, maxPoints: Int = 3_000_000): VoxelCloud {
+            val c = VoxelCloud(v.voxelSize, maxPoints)
+            var n = INITIAL
+            while (n < v.size) n *= 2
+            c.size = v.size
+            c.keys = v.keys.copyOf(n)
+            c.xyz = v.xyz.copyOf(n * 3)
+            c.rgb = v.rgb.copyOf(n * 3)
+            c.weight = v.weight.copyOf(n)
+            c.hits = v.hits.copyOf(n)
+            c.lastFrame = IntArray(n) { -1 }
+            c.table = c.buildTable(n * 2)
+            c.confirmed = (0 until v.size).count { v.isConfirmed(it) }
+            return c
+        }
+
         const val MIN_HITS = 3
         private const val INITIAL = 1 shl 16
         private const val BIAS = 1 shl 20
         private const val MASK = (1L shl 21) - 1
+    }
+}
+
+/**
+ * The points a [VoxelCloud] had at one moment, readable from other threads without copying.
+ * If scanning goes on, single points may show a slightly newer average, which is harmless.
+ */
+class CloudView(
+    val voxelSize: Float, val size: Int,
+    internal val keys: LongArray, internal val xyz: FloatArray, internal val rgb: FloatArray,
+    internal val weight: FloatArray, internal val hits: ByteArray,
+) {
+    fun x(i: Int) = xyz[i * 3]
+    fun y(i: Int) = xyz[i * 3 + 1]
+    fun z(i: Int) = xyz[i * 3 + 2]
+    fun r(i: Int) = rgb[i * 3].toInt()
+    fun g(i: Int) = rgb[i * 3 + 1].toInt()
+    fun b(i: Int) = rgb[i * 3 + 2].toInt()
+    fun isConfirmed(i: Int) = (hits[i].toInt() and 0xFF) >= VoxelCloud.MIN_HITS
+
+    /** Confirmed points, only those inside [region] if there is one. */
+    inline fun forEach(region: Region?, f: (i: Int, x: Float, y: Float, z: Float) -> Unit) {
+        for (i in 0 until size) if (isConfirmed(i)) {
+            val x = x(i); val y = y(i); val z = z(i)
+            if (region == null || region.contains(x, y, z)) f(i, x, y, z)
+        }
     }
 }

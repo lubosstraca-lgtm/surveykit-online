@@ -88,11 +88,11 @@ class CoreTest {
             Locale.setDefault(Locale.forLanguageTag("sk-SK"))
             val c = VoxelCloud(0.01f)
             c.see(1f, 2f, -3f); c.see(-1.5f, 0.25f, 4f); c.see(9f, 9f, 9f, times = 1)
-            val text = ByteArrayOutputStream().also { Exporter.write(c, ExportFormat.XYZ, it) }.toString()
+            val text = ByteArrayOutputStream().also { Exporter.write(c.view(), null, ExportFormat.XYZ, it) }.toString()
             assertEquals("1.0000 3.0000 2.0000 10 20 30\n-1.5000 -4.0000 0.2500 10 20 30\n", text)
             // Kept in build/samples so they can be opened in other software.
             val dir = File("build/samples").apply { mkdirs() }
-            for (f in ExportFormat.entries) File(dir, "t.${f.extension}").outputStream().use { Exporter.write(c, f, it) }
+            for (f in ExportFormat.entries) File(dir, "t.${f.extension}").outputStream().use { Exporter.write(c.view(), null, f, it) }
             assertEquals(227L + 2 * 26, File(dir, "t.las").length())
         } finally { Locale.setDefault(old) }
     }

@@ -16,14 +16,18 @@ import com.google.ar.core.exceptions.CameraNotAvailableException
 import com.google.ar.core.exceptions.DeadlineExceededException
 import com.google.ar.core.exceptions.NotYetAvailableException
 import com.google.ar.core.exceptions.ResourceExhaustedException
+import online.surveykit.scan.core.CloudView
 import online.surveykit.scan.core.ColorFrame
 import online.surveykit.scan.core.DepthFrame
 import online.surveykit.scan.core.DepthProjector
+import online.surveykit.scan.core.Picker
 import online.surveykit.scan.core.Plane
+import online.surveykit.scan.core.Region
 import online.surveykit.scan.core.VoxelCloud
 import java.nio.ByteOrder
 import javax.microedition.khronos.egl.EGLConfig
 import javax.microedition.khronos.opengles.GL10
+import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.hypot
 import kotlin.math.sin
@@ -31,19 +35,33 @@ import kotlin.math.sqrt
 
 /** Owns the cloud. Everything here except the volatile fields runs on the GL thread. */
 class ScanRenderer(private val rotation: () -> Int, private val onStatus: (Status) -> Unit) : GLSurfaceView.Renderer {
-    data class Status(val points: Int, val hint: String, val diagnostics: String)
+    class Status(
+        val points: Int, val hint: String, val diagnostics: String,
+        val cloud: CloudView, /** Changes whenever the cloud does. */ val version: Int,
+        val camera: MapView.Camera?, /** x, z pairs */ val path: FloatArray,
+    )
 
     @Volatile var session: Session? = null
     @Volatile var scanning = false
     @Volatile var maxRange = 4f
     @Volatile var orbiting = false
     val orbit = Orbit()
+    /** Hides everything outside it in the 3D view. While scanning, all points stay visible. */
+    @Volatile var crop: Region? = null
+    /** Loaded from disk: its coordinate origin is gone, so it cannot be continued. */
+    @Volatile var restored = false
+        private set
 
     var cloud = VoxelCloud(0.01f)
         private set
 
     private var background: CameraBackground? = null
     private var points: PointRenderer? = null
+    private var marks: MarkRenderer? = null
+    private var measured = listOf<FloatArray>()
+    private var orbitMvp: FloatArray? = null
+    private var path = FloatArray(0)
+    private var mapCamera: MapView.Camera? = null
     private var width = 1
     private var height = 1
     private var anchor: Anchor? = null
@@ -53,13 +71,28 @@ class ScanRenderer(private val rotation: () -> Int, private val onStatus: (Statu
     private var lastNewMs = 0L
     private var depthInfo = "-"
 
-    fun newScan(voxel: Float) {
+    fun newScan(voxel: Float) = replaceCloud(VoxelCloud(voxel))
+
+    fun restore(saved: VoxelCloud) {
+        replaceCloud(saved)
+        restored = true
+        fitOrbit()
+        orbiting = true
+    }
+
+    private fun replaceCloud(new: VoxelCloud) {
         scanning = false
+        restored = false
+        crop = null
+        measured = emptyList()
+        path = FloatArray(0)
+        mapCamera = null
+        frameId++
         orbiting = false
         anchor?.detach()
         anchor = null
         lastPose = null
-        cloud = VoxelCloud(voxel)
+        cloud = new
         points?.reset()
     }
 
@@ -67,6 +100,7 @@ class ScanRenderer(private val rotation: () -> Int, private val onStatus: (Statu
         // Also called after the GL context was lost; the cloud is uploaded again from memory.
         background = CameraBackground()
         points = PointRenderer()
+        marks = MarkRenderer()
     }
 
     override fun onSurfaceChanged(gl: GL10?, w: Int, h: Int) { width = w; height = h }
@@ -81,12 +115,13 @@ class ScanRenderer(private val rotation: () -> Int, private val onStatus: (Statu
         s.setCameraTextureName(background.texture)
         s.setDisplayGeometry(rotation(), width, height)
         val frame = try { s.update() } catch (e: CameraNotAvailableException) {
-            return onStatus(Status(cloud.confirmed, "Kamera nie je dostupná. Zavri iné aplikácie s kamerou.", depthInfo))
+            return onStatus(status("Kamera nie je dostupná. Zavri iné aplikácie s kamerou."))
         }
         val camera = frame.camera
         val tracking = camera.trackingState == TrackingState.TRACKING
         if (tracking && scanning) scan(s, frame, camera)
-        points.sync(cloud)
+        if (tracking) anchor?.let { track(it.pose.inverse().compose(camera.displayOrientedPose)) }
+        points.sync(cloud, if (orbiting) crop else null)
 
         val proj = FloatArray(16)
         val view = FloatArray(16)
@@ -96,6 +131,8 @@ class ScanRenderer(private val rotation: () -> Int, private val onStatus: (Statu
             orbit.view(view)
             Matrix.multiplyMM(mvp, 0, proj, 0, view, 0)
             points.draw(mvp, pointPx(proj))
+            marks?.draw(mvp, measured)
+            orbitMvp = mvp
         } else {
             background.draw(frame)
             val a = anchor
@@ -110,13 +147,47 @@ class ScanRenderer(private val rotation: () -> Int, private val onStatus: (Statu
                 points.draw(mvp, pointPx(proj))
             }
         }
-        onStatus(Status(cloud.confirmed, hint(camera, tracking), depthInfo))
+        onStatus(status(hint(camera, tracking)))
+    }
+
+    private fun status(hint: String) =
+        Status(cloud.confirmed, hint, depthInfo, cloud.view(), frameId, if (orbiting) null else mapCamera, path)
+
+    private fun track(p: Pose) {
+        // Where the phone looks; pointed straight down, its top edge shows the direction instead.
+        val look = p.zAxis
+        val up = p.yAxis
+        val s = if (look[1] > 0) 1 else -1
+        val dx = -look[0] + s * up[0] * abs(look[1])
+        val dz = -look[2] + s * up[2] * abs(look[1])
+        mapCamera = MapView.Camera(p.tx(), p.tz(), dx, dz)
+        val n = path.size
+        if (scanning && (n == 0 || hypot(p.tx() - path[n - 2], p.tz() - path[n - 1]) > 0.1f)) path += floatArrayOf(p.tx(), p.tz())
+    }
+
+    /** A tap in the 3D view: first point, second point, then start over. */
+    fun measure(x: Float, y: Float, radius: Float) {
+        val mvp = orbitMvp ?: return
+        val c = cloud.view()
+        val i = Picker.pick(c, crop, mvp, width, height, x, y, radius)
+        if (i < 0) return
+        measured = (if (measured.size == 2) emptyList() else measured) + listOf(floatArrayOf(c.x(i), c.y(i), c.z(i)))
+    }
+
+    private fun measureText() = when (measured.size) {
+        0 -> "Ťukni na dva body a odmeriam ich vzdialenosť"
+        1 -> "Ťukni na druhý bod"
+        else -> {
+            val (a, b) = measured
+            val flat = hypot(b[0] - a[0], b[2] - a[2])
+            "Vzdialenosť ${metres(hypot(flat, b[1] - a[1]))}\nVodorovne ${metres(flat)}, prevýšenie ${metres(b[1] - a[1], signed = true)}"
+        }
     }
 
     private fun pointPx(proj: FloatArray) = cloud.voxelSize * 1.3f * proj[5] * height / 2
 
     private fun hint(camera: Camera, tracking: Boolean) = when {
-        orbiting -> "Otáčaj prstom, dvoma prstami približuj a posúvaj"
+        orbiting -> (if (restored) "Obnovený sken, pokračovať sa v ňom už nedá\n" else "") + measureText()
         !tracking -> when (camera.trackingFailureReason) {
             TrackingFailureReason.INSUFFICIENT_LIGHT -> "Je málo svetla"
             TrackingFailureReason.EXCESSIVE_MOTION -> "Hýb telefónom pomalšie"
@@ -193,7 +264,7 @@ class ScanRenderer(private val rotation: () -> Int, private val onStatus: (Statu
 
     fun fitOrbit() {
         val step = maxOf(1, cloud.size / 20000)
-        val idx = (0 until cloud.size step step).filter { cloud.isConfirmed(it) }
+        val idx = (0 until cloud.size step step).filter { cloud.isConfirmed(it) && crop?.contains(cloud.x(it), cloud.y(it), cloud.z(it)) != false }
         if (idx.isEmpty()) return
         fun range(f: (Int) -> Float) = idx.map(f).sorted().let { it[(it.size * 0.02).toInt()] to it[(it.size * 0.98).toInt()] }
         val r = listOf(range(cloud::x), range(cloud::y), range(cloud::z))
