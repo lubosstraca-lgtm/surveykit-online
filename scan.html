@@ -70,7 +70,7 @@ pre { white-space:pre-wrap; overflow-wrap:anywhere; font-size:12px; margin:10px 
 
 <script>
 'use strict';
-const VERSION = '1';
+const VERSION = '2';
 const MIN_HITS = 3;            // different viewpoints needed before a point counts
 const MAX_POINTS = 2000000;
 const MIN_RANGE = 0.2;
@@ -341,23 +341,57 @@ const number = n => n.toLocaleString('sk-SK');
 /* ---------- Scanning ---------- */
 let cloud = null, points = null, camera = null, saved = true, session = null;
 
+/**
+ * Browsers reject an unsupported combination without saying which part is the problem, so go from the
+ * best setup to the simplest. The last one makes everything optional and shows what the phone grants.
+ */
+const CPU = { usagePreference: ['cpu-optimized'], dataFormatPreference: ['luminance-alpha', 'float32'] };
+const SETUPS = [
+  { name: 'surová hĺbka', need: ['depth-sensing', 'dom-overlay'], want: ['camera-access'], depth: { ...CPU, depthTypeRequest: ['raw', 'smooth'] } },
+  { name: 'základná hĺbka', need: ['depth-sensing', 'dom-overlay'], want: ['camera-access'], depth: CPU },
+  { name: 'bez farby', need: ['depth-sensing', 'dom-overlay'], want: [], depth: CPU },
+  { name: 'všetko voliteľné', need: [], want: ['depth-sensing', 'dom-overlay', 'camera-access'],
+    depth: { usagePreference: ['cpu-optimized', 'gpu-optimized'], dataFormatPreference: ['luminance-alpha', 'float32'] } },
+];
+let setup = 0;
+const attempts = [];
+
+async function openSession() {
+  for (; setup < SETUPS.length; setup++) {
+    const { name, need, want, depth } = SETUPS[setup];
+    let s;
+    try {
+      s = await navigator.xr.requestSession('immersive-ar', {
+        requiredFeatures: need, optionalFeatures: want, domOverlay: { root: $('hud') }, depthSensing: depth,
+      });
+    } catch (e) {
+      if (attempts.length && !navigator.userActivation?.isActive && e.name !== 'NotSupportedError')
+        throw Object.assign(new Error('treba nové ťuknutie'), { name: 'TapAgain' });
+      attempts.push(`${name}: ${e.name}`); showDiag({ pokusy: attempts.join(', ') });
+      if (e.name !== 'NotSupportedError') throw e;
+      continue;
+    }
+    const has = s.enabledFeatures ? [...s.enabledFeatures] : need;
+    let usage = '-';
+    try { usage = `${s.depthUsage} ${s.depthDataFormat}`; } catch { /* throws when depth is off */ }
+    attempts.push(`${name}: OK`);
+    showDiag({ pokusy: attempts.join(', '), povolene_funkcie: has.join(' '), pouzitie_hlbky: usage });
+    if (usage.startsWith('cpu-optimized')) return s;
+    await s.end().catch(() => {});
+    throw Object.assign(new Error(usage === '-' ? 'AR beží, ale bez hĺbky' : `hĺbka len ako ${usage}`), { name: 'NoDepth' });
+  }
+  setup = 0;
+  throw Object.assign(new Error('žiadne nastavenie AR neprešlo'), { name: 'NotSupportedError' });
+}
+
 async function start() {
   if (!saved && !confirm('Nový sken zmaže ten aktuálny, ktorý si ešte nestiahol. Pokračovať?')) return;
   showError(''); $('start').disabled = true;
   const maxRange = +$('range').value;
   try {
     $('hud').hidden = false;
-    const s = await navigator.xr.requestSession('immersive-ar', {
-      requiredFeatures: ['depth-sensing', 'dom-overlay'],
-      optionalFeatures: ['camera-access'],
-      domOverlay: { root: $('hud') },
-      depthSensing: {
-        usagePreference: ['cpu-optimized'],
-        dataFormatPreference: ['luminance-alpha', 'float32'],
-        depthTypeRequest: ['raw', 'smooth'], // ignored by browsers that do not know it
-      },
-    });
-    session = s;
+    const s = await openSession();
+    session = s; attempts.length = 0;
     s.addEventListener('end', finished);
     await gl.makeXRCompatible();
     s.updateRenderState({ baseLayer: new XRWebGLLayer(s, gl), depthNear: 0.05, depthFar: 50 });
@@ -369,7 +403,9 @@ async function start() {
     if (session) await session.end().catch(() => {});
     $('hud').hidden = true;
     showDiag({ chyba: `${e.name}: ${e.message}` });
-    showError(e.name === 'NotSupportedError' ? 'Tento telefón alebo prehliadač nepodporuje snímanie hĺbky. Potrebuješ aktuálny Chrome a telefón s ARCore Depth API.'
+    showError(e.name === 'TapAgain' ? 'Toto nastavenie telefón nepodporuje. Ťukni na „Začať skenovať“ ešte raz, skúsim jednoduchšie.'
+      : e.name === 'NoDepth' ? `Chrome na tomto telefóne nedáva stránke použiteľnú hĺbku (${e.message}). Pošli text z diagnostiky.`
+      : e.name === 'NotSupportedError' ? 'Tento telefón alebo prehliadač nepodporuje snímanie hĺbky. Potrebuješ aktuálny Chrome a telefón s ARCore Depth API.'
       : e.name === 'NotAllowedError' ? 'Bez povolenia kamery a AR sa skenovať nedá. Povoľ ich v nastaveniach stránky v Chrome.'
       : `Skenovanie sa nepodarilo spustiť (${e.name}: ${e.message}).`);
   } finally { $('start').disabled = false; }
@@ -514,6 +550,9 @@ addEventListener('beforeunload', e => { if (!saved) e.preventDefault(); });
   if (!isSecureContext) return showError('Kamera funguje len cez HTTPS adresu.');
   const ok = await navigator.xr?.isSessionSupported('immersive-ar').catch(() => false);
   showDiag({ ar: ok ? 'áno' : 'nie' });
+  const model = await navigator.userAgentData?.getHighEntropyValues?.(['model', 'platformVersion', 'fullVersionList']).catch(() => null);
+  if (model) showDiag({ telefon: `${model.model}, Android ${model.platformVersion}`,
+    chrome: model.fullVersionList?.map(b => `${b.brand} ${b.version}`).join('; ') });
   if (ok) $('start').disabled = false;
   else showError('Skenovať sa dá len na Androide v prehliadači Chrome, na telefóne s podporou ARCore. Na počítači ani na iPhone to nejde.');
 })();
