@@ -35,7 +35,9 @@ import com.google.ar.core.Config
 import com.google.ar.core.Session
 import online.surveykit.scan.core.ExportFormat
 import online.surveykit.scan.core.Exporter
+import online.surveykit.scan.core.FloorLeveler
 import online.surveykit.scan.core.FloorPlan
+import online.surveykit.scan.core.PhotoSet
 import online.surveykit.scan.core.Region
 import online.surveykit.scan.core.ScanStore
 import online.surveykit.scan.core.Smoother
@@ -55,6 +57,8 @@ import kotlin.math.pow
 class MainActivity : Activity(), PlanScreen.Host {
     private lateinit var glView: GLSurfaceView
     private lateinit var renderer: ScanRenderer
+    private lateinit var photos: PhotoSet
+    private lateinit var recorder: PhotoRecorder
     private lateinit var count: TextView
     private lateinit var hint: TextView
     private lateinit var diagnostics: TextView
@@ -67,6 +71,8 @@ class MainActivity : Activity(), PlanScreen.Host {
     private val colorButtons = ArrayList<Button>()
     private val smoothButtons = ArrayList<Button>()
     private var smoothing = 0
+    private var leveled = false
+    private lateinit var levelButton: Button
     private lateinit var planScreen: PlanScreen
 
     private var session: Session? = null
@@ -107,7 +113,9 @@ class MainActivity : Activity(), PlanScreen.Host {
         store = ScanStore(File(filesDir, "scan.bin"))
         glView = GLSurfaceView(this)
         @Suppress("DEPRECATION")
-        renderer = ScanRenderer({ windowManager.defaultDisplay.rotation }) { s -> runOnUiThread { show(s) } }
+        photos = PhotoSet(File(filesDir, "photos"))
+        recorder = PhotoRecorder(photos)
+        renderer = ScanRenderer(recorder, { windowManager.defaultDisplay.rotation }) { s -> runOnUiThread { show(s) } }
         glView.preserveEGLContextOnPause = true
         glView.setEGLContextClientVersion(3)
         glView.setEGLConfigChooser(8, 8, 8, 8, 24, 0)
@@ -145,7 +153,7 @@ class MainActivity : Activity(), PlanScreen.Host {
         }
         scanButton = button("Skenovať") {
             renderer.scanning = !renderer.scanning
-            if (renderer.scanning) { renderer.orbiting = false; exported = false; smoothing = 0 }
+            if (renderer.scanning) { renderer.orbiting = false; exported = false; smoothing = 0; leveled = false }
             refresh()
         }
         viewButton = button("3D") {
@@ -214,28 +222,34 @@ class MainActivity : Activity(), PlanScreen.Host {
         label("Farba (spoľahlivosť: červená nízka, zelená vysoká)")
         choices(colorButtons, listOf("Skutočná", "Spoľahlivosť")) { renderer.byConfidence = it == 1; refresh() }
         label("Vyhladenie a odstránenie šumu")
-        choices(smoothButtons, SMOOTHING.map { it.first }) { smooth(it) }
+        choices(smoothButtons, SMOOTHING.map { it.first }) { process(it, leveled) }
+        val one = ArrayList<Button>()
+        choices(one, listOf("Vyrovnať podlahu (len v interiéri)")) { process(smoothing, !leveled) }
+        levelButton = one[0]
     }
 
     /** Always starts from the measured points, so any level can be taken back. */
-    private fun smooth(level: Int) {
-        if (busy || loading || level == smoothing) return
+    private fun process(level: Int, floor: Boolean) {
+        if (busy || loading || (level == smoothing && floor == leveled)) return
         renderer.scanning = false
         smoothingBusy = true
-        hint.text = "Vyhladzujem, chvíľu to potrvá"
+        hint.text = "Upravujem body, chvíľu to potrvá"
         refresh()
         glView.queueEvent {
             val raw = renderer.rawView()
             val version = renderer.rawVersion
             worker.execute {
-                val result = runCatching { if (level == 0) null else Smoother.smooth(raw, SMOOTHING[level].second) }
+                val result = runCatching {
+                    val smooth = if (level == 0) null else Smoother.smooth(raw, SMOOTHING[level].second)
+                    if (floor) FloorLeveler.level(smooth?.view() ?: raw) ?: error("podlahu som v skene nenašiel") else smooth
+                }
                 runOnUiThread {
                     if (isDestroyed) return@runOnUiThread
-                    result.onFailure { smoothingBusy = false; refresh(); toast("Vyhladenie sa nepodarilo: ${it.message}") }
+                    result.onFailure { smoothingBusy = false; refresh(); toast("Úprava sa nepodarila: ${it.message}") }
                     result.onSuccess { cloud ->
                         glView.queueEvent {
                             val used = renderer.showSmoothed(cloud, version)
-                            runOnUiThread { smoothingBusy = false; if (used) smoothing = level; refresh() }
+                            runOnUiThread { smoothingBusy = false; if (used) { smoothing = level; leveled = floor }; refresh() }
                         }
                     }
                 }
@@ -339,6 +353,7 @@ class MainActivity : Activity(), PlanScreen.Host {
     private fun loadSaved() {
         if (!store.exists) return
         loading = true
+        recorder.loadCount()
         saver.execute {
             val result = runCatching { VoxelCloud.restore(store.load()) }
             runOnUiThread {
@@ -365,7 +380,8 @@ class MainActivity : Activity(), PlanScreen.Host {
         fun mark(buttons: List<Button>, chosen: Int) = buttons.forEachIndexed { i, b -> b.setTextColor(if (i == chosen) 0xFFF99202.toInt() else 0xFFFFFFFF.toInt()) }
         mark(colorButtons, if (renderer.byConfidence) 1 else 0)
         mark(smoothButtons, smoothing)
-        for (b in smoothButtons) b.isEnabled = pointCount > 0 && !busy && !loading
+        mark(listOf(levelButton), if (leveled) 0 else -1)
+        for (b in smoothButtons + levelButton) b.isEnabled = pointCount > 0 && !busy && !loading
     }
 
     private fun newScan() {
@@ -378,12 +394,13 @@ class MainActivity : Activity(), PlanScreen.Host {
         fun check(label: String, on: Boolean) = CheckBox(this).apply { text = label; isChecked = on }
         val a = check("Dorovnávať na už naskenované", align)
         val f = check("Rovná podlaha (len v interiéri)", flatFloor)
+        val ph = check("Ukladať fotky (pre SfM a splat)", recorder.enabled)
         val form = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(24), dp(12), dp(24), 0)
             addView(TextView(context).apply { text = "Rozostup bodov" }); addView(v)
             addView(TextView(context).apply { text = "Dosah" }); addView(r)
-            addView(a); addView(f)
+            addView(a); addView(f); addView(ph)
         }
         AlertDialog.Builder(this).setTitle("Nový sken").setView(form)
             .apply { if (!exported && pointCount > 0) setMessage("Aktuálny sken ešte nie je exportovaný a zmaže sa.") }
@@ -392,11 +409,13 @@ class MainActivity : Activity(), PlanScreen.Host {
                 voxel = v.selectedItemPosition; range = r.selectedItemPosition
                 align = a.isChecked; flatFloor = f.isChecked
                 exported = true
-                smoothing = 0
+                smoothing = 0; leveled = false
+                recorder.enabled = ph.isChecked
                 renderer.maxRange = RANGES[range].second
                 planScreen.reset()
                 miniMap.setPlan(null, null)
                 glView.queueEvent {
+                    recorder.reset()
                     renderer.newScan(VOXELS[voxel].second, align, flatFloor)
                     // Behind any save of the old scan that is still running.
                     runOnUiThread { nextSave = 0; saver.execute { store.delete() }; refresh() }
@@ -405,9 +424,9 @@ class MainActivity : Activity(), PlanScreen.Host {
     }
 
     private fun chooseFormat() {
-        val what = (if (renderer.crop != null) "Export len vybranej oblasti" else "Export celého skenu") + if (smoothing > 0) ", vyhladené" else ""
-        AlertDialog.Builder(this).setTitle(what).setItems(ExportFormat.entries.map { it.label }.toTypedArray()) { _, i ->
-            export(ExportFormat.entries[i])
+        val what = (if (renderer.crop != null) "Export len vybranej oblasti" else "Export celého skenu") + (if (smoothing > 0) ", vyhladené" else "") + if (leveled) ", vyrovnaná podlaha" else ""
+        AlertDialog.Builder(this).setTitle(what).setItems((ExportFormat.entries.map { it.label } + if (recorder.count > 0) listOf("Fotky s polohami, ${recorder.count} ks (ZIP)") else emptyList()).toTypedArray()) { _, i ->
+            if (i < ExportFormat.entries.size) export(ExportFormat.entries[i]) else exportPhotos()
         }.show()
     }
 
@@ -418,6 +437,14 @@ class MainActivity : Activity(), PlanScreen.Host {
         glView.queueEvent {
             val cloud = renderer.shownView()
             runOnUiThread { writeFile("sken", format.extension, region == null) { Exporter.write(cloud, region, format, it) } }
+        }
+    }
+
+    private fun exportPhotos() {
+        renderer.scanning = false
+        glView.queueEvent {
+            val cloud = renderer.rawView()
+            runOnUiThread { writeFile("fotky", "zip", false) { photos.export(cloud, it) } }
         }
     }
 
@@ -529,6 +556,11 @@ class MainActivity : Activity(), PlanScreen.Host {
                     lightEstimationMode = Config.LightEstimationMode.DISABLED
                     updateMode = Config.UpdateMode.LATEST_CAMERA_IMAGE
                 })
+                // Photos need more than the default 640 x 480; everything else stays as ARCore prefers it.
+                val usual = s.cameraConfig
+                s.getSupportedCameraConfigs(CameraConfigFilter(s))
+                    .filter { it.cameraId == usual.cameraId && it.fpsRange == usual.fpsRange && it.textureSize == usual.textureSize && it.depthSensorUsage == usual.depthSensorUsage && it.imageSize.width <= 1920 }
+                    .maxByOrNull { it.imageSize.width * it.imageSize.height }?.let { s.cameraConfig = it }
                 val stereo = CameraConfigFilter(s).setStereoCameraUsage(EnumSet.of(CameraConfig.StereoCameraUsage.REQUIRE_AND_USE))
                 renderer.deviceInfo = ", dve kamery naraz: " + if (s.getSupportedCameraConfigs(stereo).isEmpty()) "nie" else "áno"
                 session = s

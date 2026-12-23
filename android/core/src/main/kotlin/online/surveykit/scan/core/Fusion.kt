@@ -27,8 +27,9 @@ class Fusion(val cloud: VoxelCloud, private val align: Boolean = true, private v
     private val fit = PlaneFit(grid)
     private var frames = 0
     private var cursor = 0
-    private val heights = FloatArray(LEVELS)
+    private val levels = HeightLevels()
     private var floor = Float.NaN
+    val floorFound get() = !floor.isNaN()
     private var highest = -Float.MAX_VALUE
 
     /** Size of the present correction in metres, for display. */
@@ -60,11 +61,13 @@ class Fusion(val cloud: VoxelCloud, private val align: Boolean = true, private v
         grid.now = frames
         DepthProjector.integrate(cloud, frameId, d, c, corrected, minConfidence, minRange, maxRange) { x, y, z, w ->
             grid.add(x, y, z, w)
-            val level = (y / LEVEL + LEVELS / 2).toInt()
-            if (level in 0 until LEVELS) heights[level] += 1f
+            levels.add(y)
         }
         highest = maxOf(highest, corrected[13])
-        if (flatFloor && frames % AGE == AGE - 1) findFloor()
+        if (flatFloor && frames % AGE == AGE - 1) {
+            // Once found it stays put, unless a clearly lower one turns up.
+            levels.floor(highest - FLOOR_BELOW_PHONE)?.let { if (floor.isNaN() || it < floor - 0.2f) floor = it }
+        }
         carve(d, corrected, minConfidence, minRange, maxRange)
         frames++
     }
@@ -126,24 +129,6 @@ class Fusion(val cloud: VoxelCloud, private val align: Boolean = true, private v
         for (i in 0..2) shift[i] += (s[i] * k).toFloat()
     }
 
-    /** The lowest distinct level, with next to nothing below it and well under the phone. */
-    private fun findFloor() {
-        fun window(i: Int) = heights[i - 1] + heights[i] + heights[i + 1]
-        val total = heights.sum()
-        var below = 0f
-        for (i in 8 until LEVELS - 8) {
-            below += heights[i - 8]
-            if (below > total * 0.03f || (i - LEVELS / 2) * LEVEL > highest - FLOOR_BELOW_PHONE) return
-            val n = window(i)
-            // Walls fill all levels evenly, a floor stands out.
-            if (n < total * 0.04f || n < window(i + 1) || n < window(i - 1) || n < 3 * window(i + 7)) continue
-            val y = ((heights[i - 1] * (i - 0.5f) + heights[i] * (i + 0.5f) + heights[i + 1] * (i + 1.5f)) / n - LEVELS / 2) * LEVEL
-            // Once found it stays put, unless a clearly lower one turns up.
-            if (floor.isNaN() || y < floor - 0.2f) floor = y
-            return
-        }
-    }
-
     /** Adds a turn about the vertical through (cx, cz). */
     private fun turnAround(cx: Float, cz: Float, angle: Float) {
         val c = cos(angle); val s = sin(angle)
@@ -192,9 +177,7 @@ class Fusion(val cloud: VoxelCloud, private val align: Boolean = true, private v
         const val MAX_BEND = 0.1f
         const val DAMPING = 0.15
         const val CARVE = 150_000
-        const val LEVEL = 0.02f
-        const val LEVELS = 1000 // 10 m up and down
-        const val FLOOR_BELOW_PHONE = 0.9f
+        const val FLOOR_BELOW_PHONE = 0.7f
         const val FLOOR_REACH = 0.12f
         const val FLOOR_WEIGHT = 2.0
     }

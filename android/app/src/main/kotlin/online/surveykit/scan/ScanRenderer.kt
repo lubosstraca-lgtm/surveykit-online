@@ -35,7 +35,7 @@ import kotlin.math.sin
 import kotlin.math.sqrt
 
 /** Owns the cloud. Everything here except the volatile fields runs on the GL thread. */
-class ScanRenderer(private val rotation: () -> Int, private val onStatus: (Status) -> Unit) : GLSurfaceView.Renderer {
+class ScanRenderer(private val photos: PhotoRecorder, private val rotation: () -> Int, private val onStatus: (Status) -> Unit) : GLSurfaceView.Renderer {
     class Status(
         val points: Int, val hint: String, val diagnostics: String,
         /** What is on screen, possibly smoothed. */ val cloud: CloudView, /** Changes whenever [cloud] does. */ val version: Int,
@@ -149,6 +149,8 @@ class ScanRenderer(private val rotation: () -> Int, private val onStatus: (Statu
         val tracking = camera.trackingState == TrackingState.TRACKING
         if (scanning && smoothed != null) show(null) // new points go to the measured cloud
         if (tracking && scanning) scan(s, frame, camera)
+        val a0 = anchor
+        if (tracking && scanning && a0 != null) photos.offer(frame, camera) { fusion.correct(matrix(a0.pose.inverse().compose(camera.pose))) }
         if (tracking) anchor?.let { track(fusion.correct(matrix(it.pose.inverse().compose(camera.displayOrientedPose)))) }
         points.sync(shown, if (orbiting) crop else null, byConfidence)
 
@@ -181,7 +183,7 @@ class ScanRenderer(private val rotation: () -> Int, private val onStatus: (Statu
     }
 
     private fun status(hint: String) =
-        Status(shown.confirmed, hint, "$depthInfo$deviceInfo", shown.view(), frameId + displayChanges, cloud.view(), frameId, if (orbiting) null else mapCamera, path)
+        Status(shown.confirmed, hint, "$depthInfo$deviceInfo, fotky ${photos.count}${photos.error?.let { " ($it)" } ?: ""}", shown.view(), frameId + displayChanges, cloud.view(), frameId, if (orbiting) null else mapCamera, path)
 
     private fun matrix(p: Pose) = FloatArray(16).also { p.toMatrix(it, 0) }
 
@@ -251,7 +253,7 @@ class ScanRenderer(private val rotation: () -> Int, private val onStatus: (Statu
                         lastPose = pose
                         lastNewMs = System.currentTimeMillis()
                         depthInfo = "hĺbka ${depth.width}x${depth.height}, kamera ${image.width}x${image.height}, snímky $frameId, " +
-                            "${(System.nanoTime() - t) / 1_000_000} ms, dorovnanie ${(fusion.correction * 100).roundToInt()} cm, zmazané ${fusion.removed}"
+                            "${(System.nanoTime() - t) / 1_000_000} ms, dorovnanie ${(fusion.correction * 100).roundToInt()} cm, zmazané ${fusion.removed}, podlaha ${if (fusion.floorFound) "nájdená" else "-"}"
                     }
                 }
             }
