@@ -31,6 +31,7 @@ object DepthProjector {
     fun integrate(
         cloud: VoxelCloud, frameId: Int, d: DepthFrame, c: ColorFrame, pose: FloatArray,
         minConfidence: Int, minRange: Float, maxRange: Float,
+        onPoint: ((x: Float, y: Float, z: Float, w: Float) -> Unit)? = null,
     ) {
         val rgb = IntArray(3)
         for (py in 0 until d.height - 1) for (px in 0 until d.width - 1) {
@@ -50,8 +51,16 @@ object DepthProjector {
 
             sampleColor(c, (px + 0.5f) / d.width, (py + 0.5f) / d.height, rgb)
             // Depth error grows roughly with distance squared, so close observations count more.
-            cloud.add(frameId, wx, wy, wz, rgb[0], rgb[1], rgb[2], conf / 255f / (z * z))
+            val w = conf / 255f / (z * z)
+            cloud.add(frameId, wx, wy, wz, rgb[0], rgb[1], rgb[2], w, conf)
+            onPoint?.invoke(wx, wy, wz, w)
         }
+    }
+
+    /** Depth in metres, 0 if there is none that can be trusted. */
+    internal fun reliableDepth(d: DepthFrame, x: Int, y: Int, minConfidence: Int): Float {
+        val conf = d.confidence.data.get(y * d.confidence.rowStride + x * d.confidence.pixelStride).toInt() and 0xFF
+        return if (conf < minConfidence) 0f else depthAt(d, x, y) * 0.001f
     }
 
     private fun depthAt(d: DepthFrame, x: Int, y: Int) =

@@ -57,6 +57,7 @@ class ToolsTest {
         assertEquals(FloorPlan.FULL, fine.cells[20 * fine.width + 10]); assertEquals(FloorPlan.SPARSE, fine.cells[20 * fine.width + 32])
         val s = FloorPlan.build(c.view(), 1f..1.1f, 100)!!
         assertEquals(40, s.cells.count { it == FloorPlan.FULL })
+        assertEquals(1.05f, fine.tops[20 * fine.width], 1e-3f); assertEquals(0.05f, fine.tops[20 * fine.width + 10], 1e-3f)
         assertTrue((0 until s.height).all { s.cells[it * s.width] == FloorPlan.FULL })
         File("build/samples").mkdirs()
         File("build/samples/p.dxf").outputStream().use { s.writeDxf(rect(0f, 0f, 1f, 2f), it) }
@@ -74,10 +75,15 @@ class ToolsTest {
     }
 
     @Test fun storeRoundTripKeepsVoxels() {
-        val c = surface(0.01f, 1f) { x, _ -> x }; c.add(9, 5f, 5f, 5f, 200, 100, 50, 1f)
+        val c = surface(0.01f, 1f) { x, _ -> x }; c.add(9, 5f, 5f, 5f, 200, 100, 50, 1f, 222)
         val f = File.createTempFile("scan", null); val store = ScanStore(f); store.save(c.view()); store.save(c.view())
         val d = VoxelCloud.restore(store.load())
-        assertEquals(c.size, d.size); assertEquals(c.confirmed, d.confirmed); assertEquals(200, d.r(c.size - 1))
+        assertEquals(c.size, d.size); assertEquals(c.confirmed, d.confirmed); assertEquals(200, d.r(c.size - 1)); assertEquals(222, d.confidence(c.size - 1))
+        // Scans saved by version 0.2 of the app must still open.
+        val new = f.readBytes(); val old = java.io.ByteArrayOutputStream(); old.write(new, 0, 4); old.write(byteArrayOf(1, 0, 0, 0)); old.write(new, 8, 8)
+        for (i in 0 until c.size) old.write(new, 16 + i * 29, 28)
+        val v1 = File.createTempFile("scan", null).apply { writeBytes(old.toByteArray()) }
+        VoxelCloud.restore(ScanStore(v1).load()).let { assertEquals(c.confirmed, it.confirmed); assertEquals(c.z(77), it.z(77), 0f); assertEquals(0, it.confidence(c.size - 1)) }
         for (i in 0 until c.size) assertEquals(c.z(i), d.z(i), 0f)
         for (i in 0 until c.size step 7) d.add(10, c.x(i), c.y(i), c.z(i), 0, 0, 0, 1f)
         assertEquals(c.size, d.size)

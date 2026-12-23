@@ -4,6 +4,7 @@ import android.annotation.SuppressLint
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Canvas
+import android.graphics.Color
 import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.Path
@@ -166,17 +167,34 @@ class MapView(context: Context, private val interactive: Boolean) : View(context
         private const val PATH = 0x99F99202.toInt()
         const val BACKGROUND = 0xE60F1218.toInt()
 
-        /** Red: seen but not reliable yet. Yellow: thin. Light: done. */
-        fun image(p: FloorPlan): Bitmap {
-            val c = IntArray(p.cells.size) {
-                when (p.cells[it]) {
-                    FloorPlan.WEAK -> 0xFFB3402E.toInt()
-                    FloorPlan.SPARSE -> 0xFFE8C547.toInt()
-                    FloorPlan.FULL -> 0xFFDCE6F0.toInt()
-                    else -> 0
+        fun image(p: FloorPlan, look: Look): Bitmap {
+            val good = p.cells.indices.filter { p.cells[it] >= FloorPlan.SPARSE }
+            // Indoor scans are dark; stretch them so that the brightest few percent reach full light.
+            val light = good.map { maxOf(p.colors[it] shr 16 and 0xFF, p.colors[it] shr 8 and 0xFF, p.colors[it] and 0xFF) }.sorted()
+            val gain = if (light.isEmpty()) 1f else (235f / light[(light.size * 0.96f).toInt()].coerceAtLeast(1)).coerceIn(1f, 3f)
+            val heights = good.map { p.tops[it] }.sorted()
+            val low = if (heights.isEmpty()) 0f else heights[(heights.size * 0.02f).toInt()]
+            val high = if (heights.isEmpty()) 1f else maxOf(low + 0.1f, heights[(heights.size * 0.98f).toInt()])
+            val hsv = floatArrayOf(0f, 0.75f, 0.95f)
+            val c = IntArray(p.cells.size) { k ->
+                when {
+                    p.cells[k] == FloorPlan.EMPTY -> 0
+                    p.cells[k] == FloorPlan.WEAK -> if (look == Look.DENSITY) 0xFFB3402E.toInt() else 0x66B3402E
+                    look == Look.DENSITY -> if (p.cells[k] == FloorPlan.FULL) 0xFFDCE6F0.toInt() else 0xFFE8C547.toInt()
+                    look == Look.HEIGHT -> {
+                        hsv[0] = 240 * (1 - ((p.tops[k] - low) / (high - low)).coerceIn(0f, 1f)) // blue low, red high
+                        Color.HSVToColor(hsv)
+                    }
+                    else -> {
+                        val v = p.colors[k]
+                        fun ch(shift: Int) = ((v shr shift and 0xFF) * gain).toInt().coerceIn(25, 255)
+                        Color.rgb(ch(16), ch(8), ch(0))
+                    }
                 }
             }
             return Bitmap.createBitmap(c, p.width, p.height, Bitmap.Config.ARGB_8888)
         }
     }
+
+    enum class Look(val label: String) { REAL("Skutočné farby"), HEIGHT("Výška: modrá nízko, červená vysoko"), DENSITY("Hustota: žltá málo bodov, červená nespoľahlivé") }
 }

@@ -17,8 +17,8 @@ android {
         applicationId = "online.surveykit.scan"
         minSdk = 26
         targetSdk = 35
-        versionCode = 2
-        versionName = "0.2"
+        versionCode = 3
+        versionName = "0.3"
     }
     if (signing.isNotEmpty()) signingConfigs.create("release") {
         storeFile = rootProject.file(signing.getProperty("storeFile"))

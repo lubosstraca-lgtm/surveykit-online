@@ -19,7 +19,9 @@ class VoxelCloud(val voxelSize: Float, val maxPoints: Int = 3_000_000) {
     private var rgb = FloatArray(INITIAL * 3)
     private var weight = FloatArray(INITIAL)
     private var hits = ByteArray(INITIAL)
+    private var conf = FloatArray(INITIAL)
     private var lastFrame = IntArray(INITIAL)
+    private var misses = ByteArray(INITIAL)
     private var table = IntArray(INITIAL * 2) // index + 1, 0 = empty
 
     fun x(i: Int) = xyz[i * 3]
@@ -29,16 +31,18 @@ class VoxelCloud(val voxelSize: Float, val maxPoints: Int = 3_000_000) {
     fun g(i: Int) = rgb[i * 3 + 1].toInt()
     fun b(i: Int) = rgb[i * 3 + 2].toInt()
     fun hits(i: Int) = hits[i].toInt() and 0xFF
+    /** Mean confidence of the depth measurements, 1..255; 0 = unknown. */
+    fun confidence(i: Int) = conf[i].toInt()
     fun isConfirmed(i: Int) = hits(i) >= MIN_HITS
 
-    fun add(frame: Int, x: Float, y: Float, z: Float, r: Int, g: Int, b: Int, w: Float) {
+    fun add(frame: Int, x: Float, y: Float, z: Float, r: Int, g: Int, b: Int, w: Float, confidence: Int = 0) {
         val key = pack(cell(x), cell(y), cell(z))
         var slot = slotOf(key, table.size)
         while (true) {
             val e = table[slot]
             if (e == 0) break
             if (keys[e - 1] == key) {
-                merge(e - 1, frame, x, y, z, r, g, b, w)
+                merge(e - 1, frame, x, y, z, r, g, b, w, confidence)
                 return
             }
             slot = (slot + 1) and (table.size - 1)
@@ -56,10 +60,11 @@ class VoxelCloud(val voxelSize: Float, val maxPoints: Int = 3_000_000) {
         rgb[i * 3] = r.toFloat(); rgb[i * 3 + 1] = g.toFloat(); rgb[i * 3 + 2] = b.toFloat()
         weight[i] = w
         hits[i] = 1
+        conf[i] = confidence.toFloat()
         lastFrame[i] = frame
     }
 
-    private fun merge(i: Int, frame: Int, x: Float, y: Float, z: Float, r: Int, g: Int, b: Int, w: Float) {
+    private fun merge(i: Int, frame: Int, x: Float, y: Float, z: Float, r: Int, g: Int, b: Int, w: Float, confidence: Int = 0) {
         val total = weight[i] + w
         val k = w / total
         val p = i * 3
@@ -69,10 +74,12 @@ class VoxelCloud(val voxelSize: Float, val maxPoints: Int = 3_000_000) {
         rgb[p] += (r - rgb[p]) * k
         rgb[p + 1] += (g - rgb[p + 1]) * k
         rgb[p + 2] += (b - rgb[p + 2]) * k
+        conf[i] += (confidence - conf[i]) * k
         weight[i] = total
         if (lastFrame[i] != frame) {
             lastFrame[i] = frame
             val h = hits(i)
+            if (misses[i] > 0) misses[i]--
             if (h < 255) hits[i] = (h + 1).toByte()
             if (h + 1 == MIN_HITS) confirmed++
         }
@@ -96,7 +103,9 @@ class VoxelCloud(val voxelSize: Float, val maxPoints: Int = 3_000_000) {
         rgb = rgb.copyOf(n * 3)
         weight = weight.copyOf(n)
         hits = hits.copyOf(n)
+        conf = conf.copyOf(n)
         lastFrame = lastFrame.copyOf(n)
+        misses = misses.copyOf(n)
         table = buildTable(n * 2)
     }
 
@@ -110,8 +119,28 @@ class VoxelCloud(val voxelSize: Float, val maxPoints: Int = 3_000_000) {
         return t
     }
 
+    /**
+     * The camera saw a surface behind this point. After enough such views compared with the views that
+     * measured the point, it is dropped: it stays in memory, but has to earn its place again.
+     */
+    fun miss(i: Int): Boolean {
+        if (misses[i] < Byte.MAX_VALUE) misses[i]++
+        if (misses[i] < MIN_HITS || misses[i] * 2 <= hits(i)) return false
+        if (isConfirmed(i)) confirmed--
+        hits[i] = 0
+        misses[i] = 0
+        weight[i] = 0f // the next measurement replaces the old position
+        return true
+    }
+
+    /** For clouds made of already reliable points. */
+    internal fun confirmAll() {
+        hits.fill(MIN_HITS.toByte(), 0, size)
+        confirmed = size
+    }
+
     /** Cheap; see [CloudView]. Call on the thread that mutates the cloud. */
-    fun view() = CloudView(voxelSize, size, keys, xyz, rgb, weight, hits)
+    fun view() = CloudView(voxelSize, size, keys, xyz, rgb, weight, hits, conf)
 
     companion object {
         /** Takes over the arrays of a stored cloud. */
@@ -125,7 +154,9 @@ class VoxelCloud(val voxelSize: Float, val maxPoints: Int = 3_000_000) {
             c.rgb = v.rgb.copyOf(n * 3)
             c.weight = v.weight.copyOf(n)
             c.hits = v.hits.copyOf(n)
+            c.conf = v.conf.copyOf(n)
             c.lastFrame = IntArray(n) { -1 }
+            c.misses = ByteArray(n)
             c.table = c.buildTable(n * 2)
             c.confirmed = (0 until v.size).count { v.isConfirmed(it) }
             return c
@@ -145,7 +176,7 @@ class VoxelCloud(val voxelSize: Float, val maxPoints: Int = 3_000_000) {
 class CloudView(
     val voxelSize: Float, val size: Int,
     internal val keys: LongArray, internal val xyz: FloatArray, internal val rgb: FloatArray,
-    internal val weight: FloatArray, internal val hits: ByteArray,
+    internal val weight: FloatArray, internal val hits: ByteArray, internal val conf: FloatArray,
 ) {
     fun x(i: Int) = xyz[i * 3]
     fun y(i: Int) = xyz[i * 3 + 1]
@@ -153,6 +184,7 @@ class CloudView(
     fun r(i: Int) = rgb[i * 3].toInt()
     fun g(i: Int) = rgb[i * 3 + 1].toInt()
     fun b(i: Int) = rgb[i * 3 + 2].toInt()
+    fun confidence(i: Int) = conf[i].toInt()
     fun isConfirmed(i: Int) = (hits[i].toInt() and 0xFF) >= VoxelCloud.MIN_HITS
 
     /** Confirmed points, only those inside [region] if there is one. */

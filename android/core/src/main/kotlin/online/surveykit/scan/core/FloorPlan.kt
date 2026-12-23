@@ -13,6 +13,8 @@ class FloorPlan private constructor(
     val minX: Float, val minZ: Float, val cell: Float, val width: Int, val height: Int,
     /** One of [EMPTY], [WEAK] (seen, but not reliably yet), [SPARSE], [FULL] per cell. */
     val cells: ByteArray,
+    /** 0xRRGGBB and height of the topmost surface, valid where a cell is [SPARSE] or [FULL]. */
+    val colors: IntArray, val tops: FloatArray,
     val minY: Float, val maxY: Float,
 ) {
     /** Occupied cells as points, in the same coordinates as the exported cloud. */
@@ -65,12 +67,25 @@ class FloorPlan private constructor(
             // places as good ones with gaps. A flat floor has one point per voxel, walls and furniture more.
             val block = ceil(4 * v / cell).toInt()
             val bw = (w - 1) / block + 1
-            val sums = IntArray(bw * ((h - 1) / block + 1))
-            for (k in n.indices) sums[k / w / block * bw + k % w / block] += n[k]
+            val blocks = IntArray(bw * ((h - 1) / block + 1))
+            for (k in n.indices) blocks[k / w / block * bw + k % w / block] += n[k]
             val full = (cell / v * block).let { it * it } * 0.6f
             for (k in n.indices) if (n[k] > 0)
-                cells[k] = if (slice != null || sums[k / w / block * bw + k % w / block] >= full) FULL else SPARSE
-            return FloorPlan(x0, z0, cell, w, h, cells, y0, y1)
+                cells[k] = if (slice != null || blocks[k / w / block * bw + k % w / block] >= full) FULL else SPARSE
+
+            val tops = FloatArray(w * h) { -Float.MAX_VALUE }
+            val sums = Array(3) { IntArray(w * h) }
+            val used = IntArray(w * h)
+            val inPlan = { f: (Int, Int, Float) -> Unit ->
+                c.forEach(null) { i, x, y, z -> if (slice == null || y in slice) f(i, ((z - z0) / cell).toInt() * w + ((x - x0) / cell).toInt(), y) }
+            }
+            inPlan { _, k, y -> tops[k] = maxOf(tops[k], y) }
+            // A few centimetres below the top still belong to the same, noisy surface.
+            inPlan { i, k, y -> if (y > tops[k] - 0.05f) { sums[0][k] += c.r(i); sums[1][k] += c.g(i); sums[2][k] += c.b(i); used[k]++ } }
+            val colors = IntArray(w * h) { k ->
+                if (used[k] == 0) 0 else (sums[0][k] / used[k] shl 16) or (sums[1][k] / used[k] shl 8) or sums[2][k] / used[k]
+            }
+            return FloorPlan(x0, z0, cell, w, h, cells, colors, tops, y0, y1)
         }
     }
 }

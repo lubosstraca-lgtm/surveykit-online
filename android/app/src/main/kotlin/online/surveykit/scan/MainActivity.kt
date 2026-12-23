@@ -20,13 +20,17 @@ import android.view.View
 import android.view.WindowManager
 import android.widget.ArrayAdapter
 import android.widget.Button
+import android.widget.CheckBox
 import android.widget.FrameLayout
 import android.widget.LinearLayout
+import android.widget.SeekBar
 import android.widget.Spinner
 import android.widget.TextView
 import android.widget.Toast
 import androidx.core.content.FileProvider
 import com.google.ar.core.ArCoreApk
+import com.google.ar.core.CameraConfig
+import com.google.ar.core.CameraConfigFilter
 import com.google.ar.core.Config
 import com.google.ar.core.Session
 import online.surveykit.scan.core.ExportFormat
@@ -34,16 +38,19 @@ import online.surveykit.scan.core.Exporter
 import online.surveykit.scan.core.FloorPlan
 import online.surveykit.scan.core.Region
 import online.surveykit.scan.core.ScanStore
+import online.surveykit.scan.core.Smoother
 import online.surveykit.scan.core.Volume
 import online.surveykit.scan.core.VoxelCloud
 import java.io.File
 import java.io.OutputStream
 import java.text.SimpleDateFormat
 import java.util.Date
+import java.util.EnumSet
 import java.util.Locale
 import java.util.concurrent.Executors
 import kotlin.concurrent.thread
 import kotlin.math.hypot
+import kotlin.math.pow
 
 class MainActivity : Activity(), PlanScreen.Host {
     private lateinit var glView: GLSurfaceView
@@ -56,12 +63,18 @@ class MainActivity : Activity(), PlanScreen.Host {
     private lateinit var exportButton: Button
     private lateinit var newButton: Button
     private lateinit var miniMap: MapView
+    private lateinit var lookPanel: LinearLayout
+    private val colorButtons = ArrayList<Button>()
+    private val smoothButtons = ArrayList<Button>()
+    private var smoothing = 0
     private lateinit var planScreen: PlanScreen
 
     private var session: Session? = null
     private var installRequested = false
     private var askedPermission = false
     private var exporting = false
+    private var smoothingBusy = false
+    private val busy get() = exporting || smoothingBusy
     private var exported = true
     private var exportFile: File? = null
     private var exportIsWholeScan = false
@@ -83,6 +96,8 @@ class MainActivity : Activity(), PlanScreen.Host {
     private var loading = false
     private var voxel = 1
     private var range = 1
+    private var align = true
+    private var flatFloor = false
 
     override fun onCreate(state: Bundle?) {
         super.onCreate(state)
@@ -123,12 +138,14 @@ class MainActivity : Activity(), PlanScreen.Host {
         fun button(label: String, onClick: () -> Unit) = Button(this).apply {
             text = label
             isAllCaps = false
+            textSize = 13f
+            setPadding(0, 0, 0, 0)
             setOnClickListener { onClick() }
             row.addView(this, LinearLayout.LayoutParams(0, dp(56), 1f))
         }
         scanButton = button("Skenovať") {
             renderer.scanning = !renderer.scanning
-            if (renderer.scanning) { renderer.orbiting = false; exported = false }
+            if (renderer.scanning) { renderer.orbiting = false; exported = false; smoothing = 0 }
             refresh()
         }
         viewButton = button("3D") {
@@ -137,9 +154,11 @@ class MainActivity : Activity(), PlanScreen.Host {
             glView.queueEvent { if (on) renderer.fitOrbit(); renderer.orbiting = on; runOnUiThread { refresh() } }
             refresh()
         }
+        button("Vzhľad") { lookPanel.visibility = if (lookPanel.visibility == View.GONE) View.VISIBLE else View.GONE }
         exportButton = button("Export") { chooseFormat() }
         newButton = button("Nový") { newScan() }
 
+        lookPanel = lookPanel()
         miniMap = MapView(this, interactive = false).apply {
             contentDescription = "Pôdorys"
             visibility = View.GONE
@@ -150,9 +169,77 @@ class MainActivity : Activity(), PlanScreen.Host {
         return FrameLayout(this).apply {
             fitsSystemWindows = true
             addView(panel, FrameLayout.LayoutParams(-1, -2, Gravity.TOP))
-            addView(row, FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM))
-            addView(miniMap, FrameLayout.LayoutParams(dp(140), dp(140), Gravity.BOTTOM or Gravity.END).apply { setMargins(0, 0, dp(12), dp(68)) })
+            addView(LinearLayout(context).apply {
+                orientation = LinearLayout.VERTICAL
+                addView(miniMap, LinearLayout.LayoutParams(dp(140), dp(140)).apply { gravity = Gravity.END; setMargins(0, 0, dp(12), dp(12)) })
+                addView(lookPanel)
+                addView(row)
+            }, FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM))
             addView(planScreen, FrameLayout.LayoutParams(-1, -1))
+        }
+    }
+
+    private fun lookPanel() = LinearLayout(this).apply {
+        orientation = LinearLayout.VERTICAL
+        visibility = View.GONE
+        isClickable = true
+        setBackgroundColor(0xC80F1218.toInt())
+        setPadding(dp(12), dp(8), dp(12), dp(4))
+        fun label(s: String) = addView(TextView(context).apply { text = s; setTextColor(0xFFFFFFFF.toInt()) })
+        fun choices(into: ArrayList<Button>, names: List<String>, onPick: (Int) -> Unit) {
+            val row = LinearLayout(context)
+            names.forEachIndexed { i, name ->
+                into.add(Button(context).apply {
+                    text = name
+                    isAllCaps = false
+                    textSize = 13f
+                    setPadding(0, 0, 0, 0)
+                    setOnClickListener { onPick(i) }
+                    row.addView(this, LinearLayout.LayoutParams(0, dp(48), 1f))
+                })
+            }
+            addView(row)
+        }
+        label("Veľkosť bodov")
+        addView(SeekBar(context).apply {
+            max = 100
+            progress = 40
+            setPadding(paddingLeft, dp(8), paddingRight, dp(12))
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(b: SeekBar, value: Int, user: Boolean) { renderer.pointSize = 0.3f * 20f.pow(value / 100f) } // 0.3 to 6, middle about 1
+                override fun onStartTrackingTouch(b: SeekBar) = Unit
+                override fun onStopTrackingTouch(b: SeekBar) = Unit
+            })
+        })
+        label("Farba (spoľahlivosť: červená nízka, zelená vysoká)")
+        choices(colorButtons, listOf("Skutočná", "Spoľahlivosť")) { renderer.byConfidence = it == 1; refresh() }
+        label("Vyhladenie a odstránenie šumu")
+        choices(smoothButtons, SMOOTHING.map { it.first }) { smooth(it) }
+    }
+
+    /** Always starts from the measured points, so any level can be taken back. */
+    private fun smooth(level: Int) {
+        if (busy || loading || level == smoothing) return
+        renderer.scanning = false
+        smoothingBusy = true
+        hint.text = "Vyhladzujem, chvíľu to potrvá"
+        refresh()
+        glView.queueEvent {
+            val raw = renderer.rawView()
+            val version = renderer.rawVersion
+            worker.execute {
+                val result = runCatching { if (level == 0) null else Smoother.smooth(raw, SMOOTHING[level].second) }
+                runOnUiThread {
+                    if (isDestroyed) return@runOnUiThread
+                    result.onFailure { smoothingBusy = false; refresh(); toast("Vyhladenie sa nepodarilo: ${it.message}") }
+                    result.onSuccess { cloud ->
+                        glView.queueEvent {
+                            val used = renderer.showSmoothed(cloud, version)
+                            runOnUiThread { smoothingBusy = false; if (used) smoothing = level; refresh() }
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -161,14 +248,14 @@ class MainActivity : Activity(), PlanScreen.Host {
     private fun show(s: ScanRenderer.Status) {
         pointCount = s.points
         count.text = String.format(Locale.forLanguageTag("sk"), "%,d bodov", s.points)
-        if (!exporting) hint.text = s.hint
+        if (!busy) hint.text = s.hint
         diagnostics.text = s.diagnostics
         latest = s
         for (m in listOf(miniMap, planScreen.map)) { m.camera = s.camera; m.path = s.path; if (m.isShown) m.invalidate() }
         miniMap.visibility = if (s.points > 0) View.VISIBLE else View.GONE
         val now = SystemClock.elapsedRealtime()
         if (s.version != planVersion && now - planTime > 1000) updatePlan()
-        if (s.version != savedVersion && now > nextSave) saveScan()
+        if (s.rawVersion != savedVersion && now > nextSave) saveScan()
         refresh()
     }
 
@@ -181,11 +268,12 @@ class MainActivity : Activity(), PlanScreen.Host {
         planVersion = s.version
         val big = planScreen.visibility == View.VISIBLE
         val slice = planScreen.slice
+        val look = planScreen.look
         worker.execute {
             val small = FloorPlan.build(s.cloud, null, 160)
-            val smallImage = small?.let(MapView::image)
+            val smallImage = small?.let { MapView.image(it, look) }
             val large = if (big) FloorPlan.build(s.cloud, slice, 1000) else null
-            val largeImage = large?.let(MapView::image)
+            val largeImage = large?.let { MapView.image(it, look) }
             runOnUiThread {
                 planBusy = false
                 planTime = SystemClock.elapsedRealtime()
@@ -228,18 +316,18 @@ class MainActivity : Activity(), PlanScreen.Host {
 
     private fun saveScan() {
         val s = latest ?: return
-        if (saveBusy || loading || s.version == savedVersion || s.cloud.size == 0) return
+        if (saveBusy || loading || s.rawVersion == savedVersion || s.raw.size == 0) return
         saveBusy = true
         val start = SystemClock.elapsedRealtime()
         saver.execute {
-            val result = runCatching { store.save(s.cloud) }
+            val result = runCatching { store.save(s.raw) }
             runOnUiThread {
                 saveBusy = false
                 val now = SystemClock.elapsedRealtime()
                 // Large scans take longer to write, so save them less often.
                 nextSave = now + maxOf(15_000, (now - start) * 20)
                 result.onSuccess {
-                    savedVersion = s.version
+                    savedVersion = s.rawVersion
                     if (paused) saveScan() // points that came after this save began
                 }.onFailure {
                     if (!saveWarned) { saveWarned = true; toast("Priebežné ukladanie zlyhalo: ${it.message}") }
@@ -270,10 +358,14 @@ class MainActivity : Activity(), PlanScreen.Host {
     private fun refresh() {
         scanButton.text = if (renderer.scanning) "Pauza" else "Skenovať"
         viewButton.text = if (renderer.orbiting) "Kamera" else "3D"
-        scanButton.isEnabled = session != null && !exporting && !loading && !renderer.restored
-        viewButton.isEnabled = pointCount > 0 && !exporting
-        exportButton.isEnabled = pointCount > 0 && !exporting
-        newButton.isEnabled = !exporting && !loading
+        scanButton.isEnabled = session != null && !busy && !loading && !renderer.restored
+        viewButton.isEnabled = pointCount > 0 && !busy
+        exportButton.isEnabled = pointCount > 0 && !busy
+        newButton.isEnabled = !busy && !loading
+        fun mark(buttons: List<Button>, chosen: Int) = buttons.forEachIndexed { i, b -> b.setTextColor(if (i == chosen) 0xFFF99202.toInt() else 0xFFFFFFFF.toInt()) }
+        mark(colorButtons, if (renderer.byConfidence) 1 else 0)
+        mark(smoothButtons, smoothing)
+        for (b in smoothButtons) b.isEnabled = pointCount > 0 && !busy && !loading
     }
 
     private fun newScan() {
@@ -283,23 +375,29 @@ class MainActivity : Activity(), PlanScreen.Host {
         }
         val v = spinner(VOXELS.map { it.first }, voxel)
         val r = spinner(RANGES.map { it.first }, range)
+        fun check(label: String, on: Boolean) = CheckBox(this).apply { text = label; isChecked = on }
+        val a = check("Dorovnávať na už naskenované", align)
+        val f = check("Rovná podlaha (len v interiéri)", flatFloor)
         val form = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(24), dp(12), dp(24), 0)
             addView(TextView(context).apply { text = "Rozostup bodov" }); addView(v)
             addView(TextView(context).apply { text = "Dosah" }); addView(r)
+            addView(a); addView(f)
         }
         AlertDialog.Builder(this).setTitle("Nový sken").setView(form)
             .apply { if (!exported && pointCount > 0) setMessage("Aktuálny sken ešte nie je exportovaný a zmaže sa.") }
             .setNegativeButton("Zrušiť", null)
             .setPositiveButton("Začať nový") { _, _ ->
                 voxel = v.selectedItemPosition; range = r.selectedItemPosition
+                align = a.isChecked; flatFloor = f.isChecked
                 exported = true
+                smoothing = 0
                 renderer.maxRange = RANGES[range].second
                 planScreen.reset()
                 miniMap.setPlan(null, null)
                 glView.queueEvent {
-                    renderer.newScan(VOXELS[voxel].second)
+                    renderer.newScan(VOXELS[voxel].second, align, flatFloor)
                     // Behind any save of the old scan that is still running.
                     runOnUiThread { nextSave = 0; saver.execute { store.delete() }; refresh() }
                 }
@@ -307,7 +405,8 @@ class MainActivity : Activity(), PlanScreen.Host {
     }
 
     private fun chooseFormat() {
-        AlertDialog.Builder(this).setTitle(if (renderer.crop != null) "Export len vybranej oblasti" else "Export celého skenu").setItems(ExportFormat.entries.map { it.label }.toTypedArray()) { _, i ->
+        val what = (if (renderer.crop != null) "Export len vybranej oblasti" else "Export celého skenu") + if (smoothing > 0) ", vyhladené" else ""
+        AlertDialog.Builder(this).setTitle(what).setItems(ExportFormat.entries.map { it.label }.toTypedArray()) { _, i ->
             export(ExportFormat.entries[i])
         }.show()
     }
@@ -317,7 +416,7 @@ class MainActivity : Activity(), PlanScreen.Host {
         val region = renderer.crop
         // Queued behind the current frame, so its points are included.
         glView.queueEvent {
-            val cloud = renderer.cloud.view()
+            val cloud = renderer.shownView()
             runOnUiThread { writeFile("sken", format.extension, region == null) { Exporter.write(cloud, region, format, it) } }
         }
     }
@@ -430,6 +529,8 @@ class MainActivity : Activity(), PlanScreen.Host {
                     lightEstimationMode = Config.LightEstimationMode.DISABLED
                     updateMode = Config.UpdateMode.LATEST_CAMERA_IMAGE
                 })
+                val stereo = CameraConfigFilter(s).setStereoCameraUsage(EnumSet.of(CameraConfig.StereoCameraUsage.REQUIRE_AND_USE))
+                renderer.deviceInfo = ", dve kamery naraz: " + if (s.getSupportedCameraConfigs(stereo).isEmpty()) "nie" else "áno"
                 session = s
             }
             session!!.resume()
@@ -501,6 +602,7 @@ class MainActivity : Activity(), PlanScreen.Host {
     private companion object {
         const val SAVE = 2
         val VOXELS = listOf("5 mm" to 0.005f, "1 cm" to 0.01f, "2 cm" to 0.02f, "5 cm" to 0.05f)
+        val SMOOTHING = listOf("Bez" to 0f, "Jemné" to 0.05f, "Stredné" to 0.1f, "Silné" to 0.15f)
         val RANGES = listOf("2 m" to 2f, "4 m" to 4f, "6 m" to 6f)
     }
 }

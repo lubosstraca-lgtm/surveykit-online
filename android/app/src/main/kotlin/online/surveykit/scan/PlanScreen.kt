@@ -42,6 +42,8 @@ class PlanScreen(context: Context, private val host: Host) : LinearLayout(contex
             return Region(FloatArray(outline.size) { outline[it][0] }, FloatArray(outline.size) { outline[it][1] }, minOf(a, b), maxOf(a, b))
         }
 
+    var look = MapView.Look.REAL
+        private set
     private var tool = Tool.MEASURE
     private val outline = ArrayList<FloatArray>()
     private val measured = ArrayList<FloatArray>()
@@ -88,6 +90,7 @@ class PlanScreen(context: Context, private val host: Host) : LinearLayout(contex
             tools[Tool.SLICE] = button("Rez") { select(Tool.SLICE) }
         })
         addView(row().apply {
+            button("Farby") { look = MapView.Look.entries[(look.ordinal + 1) % MapView.Look.entries.size]; showInfo(); host.planChanged() }
             button("Celý plán") { map.fit() }
             button("Export") { host.exportPlan() }
             button("Zavrieť") { host.closePlan() }
@@ -150,7 +153,7 @@ class PlanScreen(context: Context, private val host: Host) : LinearLayout(contex
         val distance = if (measured.size == 2) "Vzdialenosť ${metres(hypot(measured[1][0] - measured[0][0], measured[1][1] - measured[0][1]))}" else null
         val base = plan?.minY ?: 0f
         info.text = when (tool) {
-            Tool.MEASURE -> distance ?: if (measured.size == 1) "Ťukni na druhý bod" else "Ťukni na dva body. Žlté miesta majú málo bodov, červené ešte nie sú spoľahlivé."
+            Tool.MEASURE -> distance ?: if (measured.size == 1) "Ťukni na druhý bod" else "Ťukni na dva body a odmeriam ich\n${look.label}"
             Tool.SLICE -> "Rez ${metres(height(sliceBar) - base)} nad najnižším bodom" + if (distance != null) "\n$distance" else ""
             Tool.AREA -> when {
                 r == null -> "Ťukaním obkresli oblasť, aspoň tri body"

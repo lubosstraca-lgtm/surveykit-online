@@ -15,7 +15,7 @@ enum class ExportFormat(val extension: String, val label: String) {
 
 /**
  * Writes confirmed points in metres, Z up: X = right, Y = forward, Z = height,
- * relative to where the scan started (AR world space is Y up).
+ * relative to where the scan started (AR world space is Y up). LAS intensity holds the confidence.
  */
 object Exporter {
     fun write(cloud: CloudView, region: Region?, format: ExportFormat, out: OutputStream) {
@@ -92,7 +92,7 @@ object Exporter {
         c.zUp(region) { x, y, z, i ->
             b.clear()
             b.putInt(q(x)).putInt(q(y)).putInt(q(z))
-            b.putShort(0).put(0x09).put(0).put(0).put(0).putShort(0) // return 1 of 1
+            b.putShort((c.confidence(i) * 257).toShort()).put(0x09).put(0).put(0).put(0).putShort(0) // return 1 of 1
             b.putShort((c.r(i) * 257).toShort()).putShort((c.g(i) * 257).toShort()).putShort((c.b(i) * 257).toShort())
             out.write(b.array())
         }

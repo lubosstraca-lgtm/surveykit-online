@@ -19,7 +19,7 @@ import com.google.ar.core.exceptions.ResourceExhaustedException
 import online.surveykit.scan.core.CloudView
 import online.surveykit.scan.core.ColorFrame
 import online.surveykit.scan.core.DepthFrame
-import online.surveykit.scan.core.DepthProjector
+import online.surveykit.scan.core.Fusion
 import online.surveykit.scan.core.Picker
 import online.surveykit.scan.core.Plane
 import online.surveykit.scan.core.Region
@@ -30,6 +30,7 @@ import javax.microedition.khronos.opengles.GL10
 import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.hypot
+import kotlin.math.roundToInt
 import kotlin.math.sin
 import kotlin.math.sqrt
 
@@ -37,7 +38,8 @@ import kotlin.math.sqrt
 class ScanRenderer(private val rotation: () -> Int, private val onStatus: (Status) -> Unit) : GLSurfaceView.Renderer {
     class Status(
         val points: Int, val hint: String, val diagnostics: String,
-        val cloud: CloudView, /** Changes whenever the cloud does. */ val version: Int,
+        /** What is on screen, possibly smoothed. */ val cloud: CloudView, /** Changes whenever [cloud] does. */ val version: Int,
+        /** As measured. */ val raw: CloudView, val rawVersion: Int,
         val camera: MapView.Camera?, /** x, z pairs */ val path: FloatArray,
     )
 
@@ -52,8 +54,16 @@ class ScanRenderer(private val rotation: () -> Int, private val onStatus: (Statu
     @Volatile var restored = false
         private set
 
-    var cloud = VoxelCloud(0.01f)
-        private set
+    @Volatile var pointSize = 1f
+    @Volatile var byConfidence = false
+    @Volatile var deviceInfo = ""
+
+    /** As measured; scanning adds to it. */
+    private var fusion = Fusion(VoxelCloud(0.01f))
+    private val cloud get() = fusion.cloud
+    private var smoothed: VoxelCloud? = null
+    private val shown get() = smoothed ?: cloud
+    private var displayChanges = 0
 
     private var background: CameraBackground? = null
     private var points: PointRenderer? = null
@@ -71,16 +81,16 @@ class ScanRenderer(private val rotation: () -> Int, private val onStatus: (Statu
     private var lastNewMs = 0L
     private var depthInfo = "-"
 
-    fun newScan(voxel: Float) = replaceCloud(VoxelCloud(voxel))
+    fun newScan(voxel: Float, align: Boolean, flatFloor: Boolean) = replace(Fusion(VoxelCloud(voxel), align, flatFloor))
 
     fun restore(saved: VoxelCloud) {
-        replaceCloud(saved)
+        replace(Fusion(saved))
         restored = true
         fitOrbit()
         orbiting = true
     }
 
-    private fun replaceCloud(new: VoxelCloud) {
+    private fun replace(new: Fusion) {
         scanning = false
         restored = false
         crop = null
@@ -92,7 +102,25 @@ class ScanRenderer(private val rotation: () -> Int, private val onStatus: (Statu
         anchor?.detach()
         anchor = null
         lastPose = null
-        cloud = new
+        fusion = new
+        show(null)
+    }
+
+    fun shownView() = shown.view()
+    fun rawView() = cloud.view()
+    val rawVersion get() = frameId
+
+    /** [version] says which measured cloud it was made from; an outdated result is ignored. */
+    fun showSmoothed(result: VoxelCloud?, version: Int): Boolean {
+        if (result != null && (version != frameId || scanning)) return false
+        show(result)
+        return true
+    }
+
+    private fun show(result: VoxelCloud?) {
+        smoothed = result
+        measured = emptyList()
+        displayChanges++
         points?.reset()
     }
 
@@ -119,9 +147,10 @@ class ScanRenderer(private val rotation: () -> Int, private val onStatus: (Statu
         }
         val camera = frame.camera
         val tracking = camera.trackingState == TrackingState.TRACKING
+        if (scanning && smoothed != null) show(null) // new points go to the measured cloud
         if (tracking && scanning) scan(s, frame, camera)
-        if (tracking) anchor?.let { track(it.pose.inverse().compose(camera.displayOrientedPose)) }
-        points.sync(cloud, if (orbiting) crop else null)
+        if (tracking) anchor?.let { track(fusion.correct(matrix(it.pose.inverse().compose(camera.displayOrientedPose)))) }
+        points.sync(shown, if (orbiting) crop else null, byConfidence)
 
         val proj = FloatArray(16)
         val view = FloatArray(16)
@@ -130,7 +159,7 @@ class ScanRenderer(private val rotation: () -> Int, private val onStatus: (Statu
             Matrix.perspectiveM(proj, 0, 55f, width / height.toFloat(), orbit.dist * 0.01f, orbit.dist * 20 + 50)
             orbit.view(view)
             Matrix.multiplyMM(mvp, 0, proj, 0, view, 0)
-            points.draw(mvp, pointPx(proj))
+            points.draw(mvp, pointPx(proj), pointSize)
             marks?.draw(mvp, measured)
             orbitMvp = mvp
         } else {
@@ -141,34 +170,37 @@ class ScanRenderer(private val rotation: () -> Int, private val onStatus: (Statu
                 val mv = FloatArray(16)
                 camera.getProjectionMatrix(proj, 0, 0.05f, 50f)
                 camera.getViewMatrix(view, 0)
-                a.pose.toMatrix(model, 0)
+                // The camera image follows the tracking, so the correction is taken back for drawing.
+                Matrix.multiplyMM(model, 0, matrix(a.pose), 0, fusion.inverse(), 0)
                 Matrix.multiplyMM(mv, 0, view, 0, model, 0)
                 Matrix.multiplyMM(mvp, 0, proj, 0, mv, 0)
-                points.draw(mvp, pointPx(proj))
+                points.draw(mvp, pointPx(proj), pointSize)
             }
         }
         onStatus(status(hint(camera, tracking)))
     }
 
     private fun status(hint: String) =
-        Status(cloud.confirmed, hint, depthInfo, cloud.view(), frameId, if (orbiting) null else mapCamera, path)
+        Status(shown.confirmed, hint, "$depthInfo$deviceInfo", shown.view(), frameId + displayChanges, cloud.view(), frameId, if (orbiting) null else mapCamera, path)
 
-    private fun track(p: Pose) {
+    private fun matrix(p: Pose) = FloatArray(16).also { p.toMatrix(it, 0) }
+
+    private fun track(p: FloatArray) {
         // Where the phone looks; pointed straight down, its top edge shows the direction instead.
-        val look = p.zAxis
-        val up = p.yAxis
-        val s = if (look[1] > 0) 1 else -1
-        val dx = -look[0] + s * up[0] * abs(look[1])
-        val dz = -look[2] + s * up[2] * abs(look[1])
-        mapCamera = MapView.Camera(p.tx(), p.tz(), dx, dz)
+        val s = if (p[9] > 0) 1 else -1
+        val dx = -p[8] + s * p[4] * abs(p[9])
+        val dz = -p[10] + s * p[6] * abs(p[9])
+        val x = p[12]
+        val z = p[14]
+        mapCamera = MapView.Camera(x, z, dx, dz)
         val n = path.size
-        if (scanning && (n == 0 || hypot(p.tx() - path[n - 2], p.tz() - path[n - 1]) > 0.1f)) path += floatArrayOf(p.tx(), p.tz())
+        if (scanning && (n == 0 || hypot(x - path[n - 2], z - path[n - 1]) > 0.1f)) path += floatArrayOf(x, z)
     }
 
     /** A tap in the 3D view: first point, second point, then start over. */
     fun measure(x: Float, y: Float, radius: Float) {
         val mvp = orbitMvp ?: return
-        val c = cloud.view()
+        val c = shown.view()
         val i = Picker.pick(c, crop, mvp, width, height, x, y, radius)
         if (i < 0) return
         measured = (if (measured.size == 2) emptyList() else measured) + listOf(floatArrayOf(c.x(i), c.y(i), c.z(i)))
@@ -215,12 +247,11 @@ class ScanRenderer(private val rotation: () -> Int, private val onStatus: (Statu
                 frame.acquireRawDepthConfidenceImage().use { conf ->
                     frame.acquireCameraImage().use { image ->
                         val t = System.nanoTime()
-                        val matrix = FloatArray(16).also { pose.toMatrix(it, 0) }
-                        DepthProjector.integrate(cloud, ++frameId, depthFrame(depth, conf, camera), colorFrame(image, frame), matrix, MIN_CONFIDENCE, MIN_RANGE, maxRange)
+                        fusion.integrate(++frameId, depthFrame(depth, conf, camera), colorFrame(image, frame), matrix(pose), MIN_CONFIDENCE, MIN_RANGE, maxRange)
                         lastPose = pose
                         lastNewMs = System.currentTimeMillis()
                         depthInfo = "hĺbka ${depth.width}x${depth.height}, kamera ${image.width}x${image.height}, snímky $frameId, " +
-                            "${(System.nanoTime() - t) / 1_000_000} ms"
+                            "${(System.nanoTime() - t) / 1_000_000} ms, dorovnanie ${(fusion.correction * 100).roundToInt()} cm, zmazané ${fusion.removed}"
                     }
                 }
             }
@@ -263,6 +294,7 @@ class ScanRenderer(private val rotation: () -> Int, private val onStatus: (Statu
         i.planes[n].let { Plane(it.buffer.order(ByteOrder.LITTLE_ENDIAN), it.rowStride, it.pixelStride) }
 
     fun fitOrbit() {
+        val cloud = shown
         val step = maxOf(1, cloud.size / 20000)
         val idx = (0 until cloud.size step step).filter { cloud.isConfirmed(it) && crop?.contains(cloud.x(it), cloud.y(it), cloud.z(it)) != false }
         if (idx.isEmpty()) return
@@ -271,10 +303,10 @@ class ScanRenderer(private val rotation: () -> Int, private val onStatus: (Statu
         orbit.set(r.map { (it.first + it.second) / 2 }, 1.3f * hypot(hypot(r[0].second - r[0].first, r[1].second - r[1].first), r[2].second - r[2].first))
     }
 
-    private companion object {
+    companion object {
         const val MIN_CONFIDENCE = 128
-        const val MIN_RANGE = 0.2f
-        val COS_TURN = cos(Math.toRadians(1.5)).toFloat()
+        private const val MIN_RANGE = 0.2f
+        private val COS_TURN = cos(Math.toRadians(1.5)).toFloat()
     }
 }
 
