@@ -80,6 +80,10 @@ class ScanRenderer(private val photos: PhotoRecorder, private val rotation: () -
     private var lastDepthTime = 0L
     private var lastNewMs = 0L
     private var depthInfo = "-"
+    private var lastFrameTime = 0L
+    /** Camera images received from ARCore. */
+    @Volatile var frames = 0
+        private set
 
     fun newScan(voxel: Float, align: Boolean, flatFloor: Boolean) = replace(Fusion(VoxelCloud(voxel), align, flatFloor))
 
@@ -146,11 +150,12 @@ class ScanRenderer(private val photos: PhotoRecorder, private val rotation: () -
             return onStatus(status("Kamera nie je dostupná. Zavri iné aplikácie s kamerou."))
         }
         val camera = frame.camera
+        if (frame.timestamp != lastFrameTime) { lastFrameTime = frame.timestamp; frames++ }
         val tracking = camera.trackingState == TrackingState.TRACKING
         if (scanning && smoothed != null) show(null) // new points go to the measured cloud
         if (tracking && scanning) scan(s, frame, camera)
         val a0 = anchor
-        if (tracking && scanning && a0 != null) photos.offer(frame, camera) { fusion.correct(matrix(a0.pose.inverse().compose(camera.pose))) }
+        if (tracking && scanning && a0 != null) photos.offer(frame, camera) { matrix(a0.pose.inverse().compose(camera.pose)).let { fusion.correct(it) to it } }
         if (tracking) anchor?.let { track(fusion.correct(matrix(it.pose.inverse().compose(camera.displayOrientedPose)))) }
         points.sync(shown, if (orbiting) crop else null, byConfidence)
 
@@ -249,7 +254,11 @@ class ScanRenderer(private val photos: PhotoRecorder, private val rotation: () -
                 frame.acquireRawDepthConfidenceImage().use { conf ->
                     frame.acquireCameraImage().use { image ->
                         val t = System.nanoTime()
-                        fusion.integrate(++frameId, depthFrame(depth, conf, camera), colorFrame(image, frame), matrix(pose), MIN_CONFIDENCE, MIN_RANGE, maxRange)
+                        val d = depthFrame(depth, conf, camera)
+                        val c = colorFrame(image, frame)
+                        val p = matrix(pose)
+                        fusion.integrate(++frameId, d, c, p, MIN_CONFIDENCE, MIN_RANGE, maxRange)
+                        photos.offerDepth(d, c, p, frame.timestamp)
                         lastPose = pose
                         lastNewMs = System.currentTimeMillis()
                         depthInfo = "hĺbka ${depth.width}x${depth.height}, kamera ${image.width}x${image.height}, snímky $frameId, " +

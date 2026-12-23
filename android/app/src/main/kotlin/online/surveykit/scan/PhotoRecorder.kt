@@ -10,6 +10,8 @@ import com.google.ar.core.Pose
 import com.google.ar.core.exceptions.DeadlineExceededException
 import com.google.ar.core.exceptions.NotYetAvailableException
 import com.google.ar.core.exceptions.ResourceExhaustedException
+import online.surveykit.scan.core.ColorSource
+import online.surveykit.scan.core.DepthFrame
 import online.surveykit.scan.core.PhotoSet
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicInteger
@@ -27,6 +29,7 @@ class PhotoRecorder(private val photos: PhotoSet) {
     private val writer = Executors.newSingleThreadExecutor()
     private val waiting = AtomicInteger()
     private var next = 0
+    private var depths = 0
     private var last: Pose? = null
     private var before: Pose? = null
     private var beforeTime = 0L
@@ -36,6 +39,7 @@ class PhotoRecorder(private val photos: PhotoSet) {
         last = null
         before = null
         next = 0
+        depths = 0
         count = 0
         error = null
         // Again at the end, as a photo of the old scan may just be finishing.
@@ -44,8 +48,8 @@ class PhotoRecorder(private val photos: PhotoSet) {
 
     fun loadCount() { writer.execute { count = photos.count; next = count } }
 
-    /** GL thread. [pose] is the camera in cloud coordinates, column-major. */
-    fun offer(frame: Frame, camera: Camera, pose: () -> FloatArray) {
+    /** GL thread. [poses]: the camera in cloud coordinates, aligned with the cloud and as tracked, column-major. */
+    fun offer(frame: Frame, camera: Camera, poses: () -> Pair<FloatArray, FloatArray>) {
         val now = camera.pose
         val previous = before
         val dt = (frame.timestamp - beforeTime) / 1e9f
@@ -62,14 +66,15 @@ class PhotoRecorder(private val photos: PhotoSet) {
                 val k = camera.imageIntrinsics
                 val f = k.focalLength
                 val c = k.principalPoint
-                val p = pose()
+                val (p, tracked) = poses()
+                val time = frame.timestamp
                 val n = next++
                 last = now
                 waiting.incrementAndGet()
                 writer.execute {
                     try {
                         photos.file(n).outputStream().buffered().use { YuvImage(nv21, ImageFormat.NV21, w, h, null).compressToJpeg(Rect(0, 0, w, h), 90, it) }
-                        photos.add(n, w, h, f[0], f[1], c[0], c[1], p)
+                        photos.add(n, w, h, f[0], f[1], c[0], c[1], p, tracked, time)
                         count++
                     } catch (e: Exception) {
                         error = e.message ?: e.javaClass.simpleName
@@ -84,6 +89,20 @@ class PhotoRecorder(private val photos: PhotoSet) {
             // No picture this time; the next frame will do.
         }
     }
+
+    /** GL thread. Keeps a depth image, so that it can be moved when the photos show where the phone really was. */
+    fun offerDepth(d: DepthFrame, c: ColorSource, tracked: FloatArray, time: Long) {
+        if (!enabled || error != null || depths >= MAX_DEPTHS || waiting.get() > 4) return
+        val kept = PhotoSet.Depth.of(d, c, tracked, time)
+        depths++
+        waiting.incrementAndGet()
+        writer.execute {
+            try { photos.addDepth(kept) } catch (e: Exception) { error = e.message ?: e.javaClass.simpleName } finally { waiting.decrementAndGet() }
+        }
+    }
+
+    /** Runs [then] when everything taken so far is on the disk. */
+    fun whenWritten(then: () -> Unit) { writer.execute(then) }
 
     private fun nv21(i: Image): ByteArray {
         val w = i.width
@@ -123,7 +142,8 @@ class PhotoRecorder(private val photos: PhotoSet) {
     }
 
     private companion object {
-        const val MAX = 600
+        const val MAX = 400
+        const val MAX_DEPTHS = 2500
         const val STEP = 0.12f
         const val TURN = 0.17f // 10 degrees
         const val CALM_MOVE = 0.4f // metres per second

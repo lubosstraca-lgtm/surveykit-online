@@ -55,7 +55,7 @@ class Fusion(val cloud: VoxelCloud, private val align: Boolean = true, private v
         return floatArrayOf(c, 0f, s, 0f, 0f, 1f, 0f, 0f, -s, 0f, c, 0f, -(c * tx - s * tz), -ty, -(s * tx + c * tz), 1f)
     }
 
-    fun integrate(frameId: Int, d: DepthFrame, c: ColorFrame, pose: FloatArray, minConfidence: Int, minRange: Float, maxRange: Float) {
+    fun integrate(frameId: Int, d: DepthFrame, c: ColorSource, pose: FloatArray, minConfidence: Int, minRange: Float, maxRange: Float) {
         if (align && frames > AGE) repeat(2) { alignTo(d, pose, minConfidence, minRange, maxRange) }
         val corrected = correct(pose)
         grid.now = frames

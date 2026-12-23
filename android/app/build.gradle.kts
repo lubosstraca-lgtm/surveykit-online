@@ -17,8 +17,10 @@ android {
         applicationId = "online.surveykit.scan"
         minSdk = 26
         targetSdk = 35
-        versionCode = 4
-        versionName = "0.4"
+        versionCode = 5
+        versionName = "0.5"
+        // OpenCV is large, and all phones with depth from ARCore are 64-bit.
+        ndk { abiFilters += "arm64-v8a" }
     }
     if (signing.isNotEmpty()) signingConfigs.create("release") {
         storeFile = rootProject.file(signing.getProperty("storeFile"))
@@ -34,5 +36,6 @@ android {
 dependencies {
     implementation(project(":core"))
     implementation("com.google.ar:core:1.58.0")
+    implementation("org.opencv:opencv:4.9.0")
     implementation("androidx.core:core:1.15.0")
 }

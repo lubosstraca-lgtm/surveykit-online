@@ -16,12 +16,37 @@ class DepthFrame(
     val fx: Float, val fy: Float, val cx: Float, val cy: Float,
 )
 
+/** Where the points get their colour from. */
+interface ColorSource {
+    /** [u], [v]: position in the depth image, 0..1. */
+    fun sample(u: Float, v: Float, out: IntArray)
+}
+
+/** Three bytes per pixel, covering the same view as the depth image. */
+class RgbFrame(val width: Int, val height: Int, val data: ByteArray) : ColorSource {
+    override fun sample(u: Float, v: Float, out: IntArray) {
+        val p = ((v * height).toInt().coerceIn(0, height - 1) * width + (u * width).toInt().coerceIn(0, width - 1)) * 3
+        for (i in 0..2) out[i] = data[p + i].toInt() and 0xFF
+    }
+}
+
 class ColorFrame(
     val width: Int, val height: Int,
     val y: Plane, val u: Plane, val v: Plane,
     /** Affine map from normalized depth coordinates to colour pixels: [x0, y0, dxdu, dydu, dxdv, dydv]. */
     val map: FloatArray,
-)
+) : ColorSource {
+    override fun sample(u: Float, v: Float, out: IntArray) {
+        val x = (map[0] + map[2] * u + map[4] * v).toInt().coerceIn(0, width - 1)
+        val y = (map[1] + map[3] * u + map[5] * v).toInt().coerceIn(0, height - 1)
+        val luma = (this.y.data.get(y * this.y.rowStride + x * this.y.pixelStride).toInt() and 0xFF).toFloat()
+        val cb = (this.u.data.get(y / 2 * this.u.rowStride + x / 2 * this.u.pixelStride).toInt() and 0xFF) - 128f
+        val cr = (this.v.data.get(y / 2 * this.v.rowStride + x / 2 * this.v.pixelStride).toInt() and 0xFF) - 128f
+        out[0] = (luma + 1.402f * cr).toInt().coerceIn(0, 255)
+        out[1] = (luma - 0.344f * cb - 0.714f * cr).toInt().coerceIn(0, 255)
+        out[2] = (luma + 1.772f * cb).toInt().coerceIn(0, 255)
+    }
+}
 
 object DepthProjector {
     /**
@@ -29,7 +54,7 @@ object DepthProjector {
      * [pose] is a column-major 4x4 camera-to-cloud matrix (camera looks along -Z, Y up).
      */
     fun integrate(
-        cloud: VoxelCloud, frameId: Int, d: DepthFrame, c: ColorFrame, pose: FloatArray,
+        cloud: VoxelCloud, frameId: Int, d: DepthFrame, c: ColorSource, pose: FloatArray,
         minConfidence: Int, minRange: Float, maxRange: Float,
         onPoint: ((x: Float, y: Float, z: Float, w: Float) -> Unit)? = null,
     ) {
@@ -49,7 +74,7 @@ object DepthProjector {
             val wy = pose[1] * x + pose[5] * y - pose[9] * z + pose[13]
             val wz = pose[2] * x + pose[6] * y - pose[10] * z + pose[14]
 
-            sampleColor(c, (px + 0.5f) / d.width, (py + 0.5f) / d.height, rgb)
+            c.sample((px + 0.5f) / d.width, (py + 0.5f) / d.height, rgb)
             // Depth error grows roughly with distance squared, so close observations count more.
             val w = conf / 255f / (z * z)
             cloud.add(frameId, wx, wy, wz, rgb[0], rgb[1], rgb[2], w, conf)
@@ -67,16 +92,4 @@ object DepthProjector {
         d.depth.data.getShort(y * d.depth.rowStride + x * d.depth.pixelStride).toInt() and 0xFFFF
 
     private fun isEdge(a: Int, b: Int) = b != 0 && abs(a - b) > a * 0.05f
-
-    private fun sampleColor(c: ColorFrame, u: Float, v: Float, out: IntArray) {
-        val m = c.map
-        val x = (m[0] + m[2] * u + m[4] * v).toInt().coerceIn(0, c.width - 1)
-        val y = (m[1] + m[3] * u + m[5] * v).toInt().coerceIn(0, c.height - 1)
-        val luma = (c.y.data.get(y * c.y.rowStride + x * c.y.pixelStride).toInt() and 0xFF).toFloat()
-        val cb = (c.u.data.get(y / 2 * c.u.rowStride + x / 2 * c.u.pixelStride).toInt() and 0xFF) - 128f
-        val cr = (c.v.data.get(y / 2 * c.v.rowStride + x / 2 * c.v.pixelStride).toInt() and 0xFF) - 128f
-        out[0] = (luma + 1.402f * cr).toInt().coerceIn(0, 255)
-        out[1] = (luma - 0.344f * cb - 0.714f * cr).toInt().coerceIn(0, 255)
-        out[2] = (luma + 1.772f * cb).toInt().coerceIn(0, 255)
-    }
 }

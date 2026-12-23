@@ -37,19 +37,24 @@ import online.surveykit.scan.core.ExportFormat
 import online.surveykit.scan.core.Exporter
 import online.surveykit.scan.core.FloorLeveler
 import online.surveykit.scan.core.FloorPlan
+import online.surveykit.scan.core.PhotoRefiner
 import online.surveykit.scan.core.PhotoSet
 import online.surveykit.scan.core.Region
 import online.surveykit.scan.core.ScanStore
 import online.surveykit.scan.core.Smoother
 import online.surveykit.scan.core.Volume
 import online.surveykit.scan.core.VoxelCloud
+import org.opencv.android.OpenCVLoader
 import java.io.File
 import java.io.OutputStream
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.EnumSet
 import java.util.Locale
+import java.util.concurrent.CancellationException
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.concurrent.thread
 import kotlin.math.hypot
 import kotlin.math.pow
@@ -72,6 +77,13 @@ class MainActivity : Activity(), PlanScreen.Host {
     private val smoothButtons = ArrayList<Button>()
     private var smoothing = 0
     private var leveled = false
+    private var refined = false
+    private var refinedCloud: VoxelCloud? = null
+    private lateinit var refinedStore: ScanStore
+    /** Set while the photos are being worked on. */
+    private var refining: AtomicBoolean? = null
+    private lateinit var refineButton: Button
+    private lateinit var dualButton: Button
     private lateinit var levelButton: Button
     private lateinit var planScreen: PlanScreen
 
@@ -111,10 +123,11 @@ class MainActivity : Activity(), PlanScreen.Host {
         exportFile = state?.getString("export")?.let(::File)
 
         store = ScanStore(File(filesDir, "scan.bin"))
+        refinedStore = ScanStore(File(filesDir, "refined.bin"))
         glView = GLSurfaceView(this)
         @Suppress("DEPRECATION")
         photos = PhotoSet(File(filesDir, "photos"))
-        recorder = PhotoRecorder(photos)
+        recorder = PhotoRecorder(photos).apply { enabled = true }
         renderer = ScanRenderer(recorder, { windowManager.defaultDisplay.rotation }) { s -> runOnUiThread { show(s) } }
         glView.preserveEGLContextOnPause = true
         glView.setEGLContextClientVersion(3)
@@ -140,7 +153,14 @@ class MainActivity : Activity(), PlanScreen.Host {
         count = text(18f)
         hint = text(14f)
         diagnostics = text(11f).apply { visibility = View.GONE }
-        panel.setOnClickListener { diagnostics.visibility = if (diagnostics.visibility == View.GONE) View.VISIBLE else View.GONE }
+        dualButton = Button(this).apply {
+            text = "Vyskúšať dve kamery naraz"
+            isAllCaps = false
+            visibility = View.GONE
+            setOnClickListener { tryTwoCameras() }
+            panel.addView(this)
+        }
+        panel.setOnClickListener { diagnostics.visibility = if (diagnostics.visibility == View.GONE) View.VISIBLE else View.GONE; dualButton.visibility = diagnostics.visibility }
 
         val row = LinearLayout(this)
         fun button(label: String, onClick: () -> Unit) = Button(this).apply {
@@ -153,6 +173,8 @@ class MainActivity : Activity(), PlanScreen.Host {
         }
         scanButton = button("Skenovať") {
             renderer.scanning = !renderer.scanning
+            // More measurements are coming, so the result from the photos will be out of date.
+            if (renderer.scanning) { smoothing = 0; leveled = false; dropRefined() }
             if (renderer.scanning) { renderer.orbiting = false; exported = false; smoothing = 0; leveled = false }
             refresh()
         }
@@ -222,15 +244,19 @@ class MainActivity : Activity(), PlanScreen.Host {
         label("Farba (spoľahlivosť: červená nízka, zelená vysoká)")
         choices(colorButtons, listOf("Skutočná", "Spoľahlivosť")) { renderer.byConfidence = it == 1; refresh() }
         label("Vyhladenie a odstránenie šumu")
-        choices(smoothButtons, SMOOTHING.map { it.first }) { process(it, leveled) }
+        choices(smoothButtons, SMOOTHING.map { it.first }) { process(it, leveled, refined) }
         val one = ArrayList<Button>()
-        choices(one, listOf("Vyrovnať podlahu (len v interiéri)")) { process(smoothing, !leveled) }
+        choices(one, listOf("Vyrovnať podlahu (len v interiéri)")) { process(smoothing, !leveled, refined) }
         levelButton = one[0]
+        choices(one, listOf("Spresniť podľa fotiek")) { refining?.set(true) ?: process(smoothing, leveled, !refined) }
+        refineButton = one[1]
     }
 
     /** Always starts from the measured points, so any level can be taken back. */
-    private fun process(level: Int, floor: Boolean) {
-        if (busy || loading || (level == smoothing && floor == leveled)) return
+    private fun process(level: Int, floor: Boolean, photo: Boolean) {
+        if (busy || loading || (level == smoothing && floor == leveled && photo == refined)) return
+        val cancelled = AtomicBoolean()
+        if (photo && refinedCloud == null && !refinedStore.exists) refining = cancelled
         renderer.scanning = false
         smoothingBusy = true
         hint.text = "Upravujem body, chvíľu to potrvá"
@@ -240,19 +266,83 @@ class MainActivity : Activity(), PlanScreen.Host {
             val version = renderer.rawVersion
             worker.execute {
                 val result = runCatching {
-                    val smooth = if (level == 0) null else Smoother.smooth(raw, SMOOTHING[level].second)
-                    if (floor) FloorLeveler.level(smooth?.view() ?: raw) ?: error("podlahu som v skene nenašiel") else smooth
+                    val better = if (photo) refinedCloud ?: refine(raw.voxelSize, cancelled) else null
+                    val base = better?.view() ?: raw
+                    val smooth = if (level == 0) better else Smoother.smooth(base, SMOOTHING[level].second)
+                    if (floor) FloorLeveler.level(smooth?.view() ?: base) ?: error("podlahu som v skene nenašiel") else smooth
                 }
                 runOnUiThread {
                     if (isDestroyed) return@runOnUiThread
-                    result.onFailure { smoothingBusy = false; refresh(); toast("Úprava sa nepodarila: ${it.message}") }
+                    refining = null
+                    result.onFailure { smoothingBusy = false; refresh(); toast(if (it is CancellationException) "Zrušené" else if (it is OutOfMemoryError) "Telefónu nestačí pamäť" else "Úprava sa nepodarila: ${it.message}") }
                     result.onSuccess { cloud ->
                         glView.queueEvent {
                             val used = renderer.showSmoothed(cloud, version)
-                            runOnUiThread { smoothingBusy = false; if (used) { smoothing = level; leveled = floor }; refresh() }
+                            runOnUiThread { smoothingBusy = false; if (used) { smoothing = level; leveled = floor; refined = photo }; refresh() }
                         }
                     }
                 }
+            }
+        }
+    }
+
+    private fun dropRefined() {
+        refined = false
+        refinedCloud = null
+        saver.execute { refinedStore.delete() }
+    }
+
+    /** Worker thread. Takes the result of last time if there is one. */
+    private fun refine(voxelSize: Float, cancelled: AtomicBoolean): VoxelCloud {
+        if (refinedStore.exists) runCatching { VoxelCloud.restore(refinedStore.load(), 4_000_000) }.onSuccess { refinedCloud = it; return it }
+        check(OpenCVLoader.initLocal()) { "knižnica OpenCV sa nenačítala" }
+        val written = CountDownLatch(1)
+        recorder.whenWritten { written.countDown() }
+        written.await()
+        val start = SystemClock.elapsedRealtime()
+        val r = PhotoRefiner(photos, voxelSize, renderer.maxRange) { stage, done ->
+            runOnUiThread { if (refining === cancelled) hint.text = "$stage, ${(done * 100).toInt()} %\nNechaj aplikáciu otvorenú" }
+            !cancelled.get()
+        }.run()
+        refinedCloud = r.cloud
+        saver.execute { runCatching { refinedStore.save(r.cloud.view()) } }
+        val text = String.format(Locale.forLanguageTag("sk"), "Použité fotky: %d z %d\nSpoločné body: %,d, nezhoda %.2f px\nNajväčší posun telefónu: %.1f cm\nBody z fotiek: %,d z %,d\nTrvanie: %d s\n\n%s",
+            r.photosUsed, r.photosTotal, r.spots, r.error, r.moved * 100, r.stereoPoints, r.cloud.confirmed, (SystemClock.elapsedRealtime() - start) / 1000, r.report)
+        runOnUiThread { if (!isDestroyed) report("Spresnené podľa fotiek", text) }
+        return r.cloud
+    }
+
+    private fun report(title: String, text: String) {
+        AlertDialog.Builder(this).setTitle(title).setMessage(text).setPositiveButton("Zavrieť", null)
+            .setNeutralButton("Zdieľať") { _, _ -> startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, "$title\n$text"), null)) }
+            .show()
+    }
+
+    /** ARCore must not be measuring meanwhile; it may lose the camera. */
+    private fun tryTwoCameras() {
+        val s = session ?: return
+        if (busy || loading) return
+        renderer.scanning = false
+        smoothingBusy = true
+        hint.text = "Skúšam dve kamery, asi pol minúty"
+        refresh()
+        worker.execute {
+            val text = runCatching {
+                val test = DualCameraTest(this)
+                test.besideArCore(s.cameraConfig.cameraId) { renderer.frames }
+                val stopped = CountDownLatch(1)
+                runOnUiThread { stopAr(); stopped.countDown() }
+                stopped.await()
+                Thread.sleep(500)
+                test.alone()
+                test.finish()
+            }.getOrElse { "Test zlyhal: ${it.javaClass.simpleName}: ${it.message}" }
+            runOnUiThread {
+                if (isDestroyed) return@runOnUiThread
+                smoothingBusy = false
+                if (!paused) { startAr(); glView.onResume() }
+                refresh()
+                report("Dve kamery naraz", text)
             }
         }
     }
@@ -351,7 +441,11 @@ class MainActivity : Activity(), PlanScreen.Host {
     }
 
     private fun loadSaved() {
-        if (!store.exists) return
+        if (!store.exists) {
+            recorder.reset() // photos without a scan are of no use
+            refinedStore.delete()
+            return
+        }
         loading = true
         recorder.loadCount()
         saver.execute {
@@ -381,6 +475,14 @@ class MainActivity : Activity(), PlanScreen.Host {
         mark(colorButtons, if (renderer.byConfidence) 1 else 0)
         mark(smoothButtons, smoothing)
         mark(listOf(levelButton), if (leveled) 0 else -1)
+        dualButton.isEnabled = session != null && !busy && !loading
+        mark(listOf(refineButton), if (refined) 0 else -1)
+        refineButton.text = when {
+            refining != null -> "Zrušiť spresňovanie"
+            recorder.count == 0 -> "Spresniť podľa fotiek (sken nemá fotky)"
+            else -> "Spresniť podľa fotiek (${recorder.count})"
+        }
+        refineButton.isEnabled = refining != null || (pointCount > 0 && recorder.count > 0 && !busy && !loading)
         for (b in smoothButtons + levelButton) b.isEnabled = pointCount > 0 && !busy && !loading
     }
 
@@ -394,7 +496,7 @@ class MainActivity : Activity(), PlanScreen.Host {
         fun check(label: String, on: Boolean) = CheckBox(this).apply { text = label; isChecked = on }
         val a = check("Dorovnávať na už naskenované", align)
         val f = check("Rovná podlaha (len v interiéri)", flatFloor)
-        val ph = check("Ukladať fotky (pre SfM a splat)", recorder.enabled)
+        val ph = check("Ukladať fotky (na spresnenie a splat)", recorder.enabled)
         val form = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(24), dp(12), dp(24), 0)
@@ -411,6 +513,7 @@ class MainActivity : Activity(), PlanScreen.Host {
                 exported = true
                 smoothing = 0; leveled = false
                 recorder.enabled = ph.isChecked
+                dropRefined()
                 renderer.maxRange = RANGES[range].second
                 planScreen.reset()
                 miniMap.setPlan(null, null)
@@ -424,7 +527,7 @@ class MainActivity : Activity(), PlanScreen.Host {
     }
 
     private fun chooseFormat() {
-        val what = (if (renderer.crop != null) "Export len vybranej oblasti" else "Export celého skenu") + (if (smoothing > 0) ", vyhladené" else "") + if (leveled) ", vyrovnaná podlaha" else ""
+        val what = (if (renderer.crop != null) "Export len vybranej oblasti" else "Export celého skenu") + (if (refined) ", spresnené" else "") + (if (smoothing > 0) ", vyhladené" else "") + if (leveled) ", vyrovnaná podlaha" else ""
         AlertDialog.Builder(this).setTitle(what).setItems((ExportFormat.entries.map { it.label } + if (recorder.count > 0) listOf("Fotky s polohami, ${recorder.count} ks (ZIP)") else emptyList()).toTypedArray()) { _, i ->
             if (i < ExportFormat.entries.size) export(ExportFormat.entries[i]) else exportPhotos()
         }.show()
@@ -573,13 +676,17 @@ class MainActivity : Activity(), PlanScreen.Host {
         }
     }
 
-    override fun onPause() {
-        super.onPause()
+    private fun stopAr() {
         // Stop the GL thread first, it must not call update() on a paused session.
         glView.onPause()
         renderer.session = null
         renderer.scanning = false
         session?.pause()
+    }
+
+    override fun onPause() {
+        super.onPause()
+        stopAr()
         paused = true
         saveScan()
     }
